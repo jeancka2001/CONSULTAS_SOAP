@@ -1,0 +1,310 @@
+// WiFi del router por GenieACS, escribiendo SOLO los parametros que ese modelo tiene.
+// (Misma logica que el portal de soporte: chat_comnet/server/src/services/genieacs.js)
+//
+// Por que: antes se mandaba una lista fija (KeyPassphrase + PreSharedKey.1.PreSharedKey +
+// X_TP_PreSharedKey + Device.WiFi...) y routers como el GN630V rechazan TODO el cambio con
+// "9002 Internal error"; ademas solo se cambiaba la red de 2.4 GHz y la tarea quedaba trabada
+// reintentandose en GenieACS.
+//   TR-098: WLANConfiguration.N.KeyPassphrase / .PreSharedKey.1.KeyPassphrase / .X_TP_PreSharedKey
+//   TR-181: Device.WiFi.AccessPoint.N.Security.KeyPassphrase (el AP que apunta a ese SSID)
+// NUNCA PreSharedKey.1.PreSharedKey (espera 64 caracteres hexadecimales).
+
+const { default: axios } = require("axios");
+
+const TIMEOUT = 15000;
+const v = (n) => (n && typeof n === "object" ? ("_value" in n ? n._value : null) : n ?? null);
+const hijos = (o) => Object.keys(o || {}).filter((k) => !Number.isNaN(Number(k)));
+const esVerdad = (x) => x === true || x === 1 || /^(true|1)$/i.test(String(x));
+const tiene = (o, k) => !!o && typeof o === "object" && k in o;
+const escribible = (n) => !(n && typeof n === "object" && n._writable === false);
+
+function cliente(hostAcs, tokenAcs) {
+    const base = String(hostAcs || "").replace(/\/+$/, "");
+    const headers = { "Content-Type": "application/json", ...(tokenAcs ? { "X-Token": String(tokenAcs) } : {}) };
+    return { base, headers };
+}
+
+function banda(texto, canal, estandar, indiceIgd) {
+    const t = String(texto || "");
+    if (/5\s*g|^\s*5/i.test(t)) return "5 GHz";
+    if (/2[.,]4/.test(t)) return "2.4 GHz";
+    if (canal > 14) return "5 GHz";
+    if (canal >= 1 && canal <= 14) return "2.4 GHz";
+    const e = String(estandar || "").toLowerCase();
+    if (e && /a|ac|ax/.test(e) && !/[bg]/.test(e)) return "5 GHz";
+    if (indiceIgd >= 5) return "5 GHz";
+    return "2.4 GHz";
+}
+
+const PROYECCION = [
+    "_id",
+    "InternetGatewayDevice.DeviceInfo.Manufacturer",
+    "InternetGatewayDevice.LANDevice.1.WLANConfiguration",
+    "Device.DeviceInfo.Manufacturer",
+    "Device.WiFi.SSID", "Device.WiFi.AccessPoint", "Device.WiFi.Radio",
+].join(",");
+
+// Busca el router por su _id tal cual y, si no aparece, con el id decodificado (%2D -> -) o
+// codificado: CONSULTAS recibe el id de distintas formas segun de donde venga.
+async function leerRouter(hostAcs, tokenAcs, id) {
+    const { base, headers } = cliente(hostAcs, tokenAcs);
+    const crudo = String(id || "").trim();
+    let decodificado = crudo;
+    try { decodificado = decodeURIComponent(crudo); } catch (_e) { /* */ }
+    const formas = [...new Set([crudo, decodificado, encodeURIComponent(decodificado).replace(/%2D/gi, "%2D")])].filter(Boolean);
+    for (const forma of formas) {
+        const url = `${base}/devices/?query=${encodeURIComponent(JSON.stringify({ _id: forma }))}&projection=${encodeURIComponent(PROYECCION)}`;
+        const { data } = await axios.get(url, { headers, timeout: TIMEOUT });
+        const raiz = Array.isArray(data) ? data[0] || null : data || null;
+        if (raiz && raiz._id) return raiz;
+    }
+    return null;
+}
+
+// "InternetGatewayDevice" (TR-098) o "Device" (TR-181). Pedirle al router algo del otro modelo da 9002.
+function modeloDatos(raiz) {
+    return raiz?.InternetGatewayDevice ? "InternetGatewayDevice" : raiz?.Device ? "Device" : null;
+}
+
+function redesDelRouter(raiz) {
+    const redes = [];
+    const wlan = raiz?.InternetGatewayDevice?.LANDevice?.["1"]?.WLANConfiguration;
+    for (const k of hijos(wlan)) {
+        const w = wlan[k];
+        const ruta = `InternetGatewayDevice.LANDevice.1.WLANConfiguration.${k}`;
+        const claves = [];
+        if (tiene(w, "KeyPassphrase") && escribible(w.KeyPassphrase)) claves.push(`${ruta}.KeyPassphrase`);
+        const psk = w?.PreSharedKey?.["1"];
+        if (tiene(psk, "KeyPassphrase") && escribible(psk.KeyPassphrase)) claves.push(`${ruta}.PreSharedKey.1.KeyPassphrase`);
+        if (tiene(w, "X_TP_PreSharedKey") && escribible(w.X_TP_PreSharedKey)) claves.push(`${ruta}.X_TP_PreSharedKey`);
+        if (!claves.length) claves.push(`${ruta}.KeyPassphrase`);
+        const canal = Number(v(w.Channel)) || null;
+        redes.push({
+            id: `igd-${k}`, indice: Number(k), ssid: v(w.SSID),
+            habilitada: v(w.Enable) === null ? null : esVerdad(v(w.Enable)),
+            banda: banda(v(w.OperatingFrequencyBand) || v(w.X_HW_RFBand), canal, v(w.Standard), Number(k)),
+            rutas: { ssid: `${ruta}.SSID`, visible: `${ruta}.SSIDAdvertisementEnabled`, claves },
+        });
+    }
+    const ssids = raiz?.Device?.WiFi?.SSID;
+    const aps = raiz?.Device?.WiFi?.AccessPoint || {};
+    const radios = raiz?.Device?.WiFi?.Radio || {};
+    for (const k of hijos(ssids)) {
+        const s = ssids[k];
+        const j = hijos(aps).find((n) => String(v(aps[n]?.SSIDReference) || "").replace(/\.$/, "") === `Device.WiFi.SSID.${k}`) || (aps[k] ? k : null);
+        const radio = radios[String(v(s.LowerLayers) || "").replace(/\.$/, "").split(".").pop()];
+        redes.push({
+            id: `tr181-${k}`, indice: Number(k), ssid: v(s.SSID),
+            habilitada: v(s.Enable) === null ? null : esVerdad(v(s.Enable)),
+            banda: banda(v(radio?.OperatingFrequencyBand), Number(v(radio?.Channel)) || null, v(radio?.OperatingStandards), 0),
+            rutas: { ssid: `Device.WiFi.SSID.${k}.SSID`, visible: j ? `Device.WiFi.AccessPoint.${j}.SSIDAdvertisementEnabled` : null, claves: j ? [`Device.WiFi.AccessPoint.${j}.Security.KeyPassphrase`] : [] },
+        });
+    }
+    const conNombre = redes.filter((r) => r.ssid !== null && r.ssid !== undefined && r.ssid !== "");
+    // Principal de cada banda: la primera encendida (la red de invitados no se toca)
+    for (const b of new Set(conNombre.map((r) => r.banda))) {
+        const deBanda = conNombre.filter((r) => r.banda === b).sort((a, c) => a.indice - c.indice);
+        const p = deBanda.find((r) => r.habilitada === true) || (deBanda.every((r) => r.habilitada === null) ? deBanda[0] : null);
+        if (p) p.principal = true;
+    }
+    return conNombre;
+}
+
+// Tareas que el router YA rechazo (siguen reintentandose): se borran con su falla
+async function limpiarTrabadas(hostAcs, tokenAcs, id) {
+    const { base, headers } = cliente(hostAcs, tokenAcs);
+    let fallas = [];
+    try {
+        const { data } = await axios.get(`${base}/faults/?query=${encodeURIComponent(JSON.stringify({ device: id }))}`, { headers, timeout: TIMEOUT });
+        fallas = (Array.isArray(data) ? data : []).filter((f) => String(f.channel || "").startsWith("task_"));
+    } catch (_e) {
+        return 0;
+    }
+    for (const f of fallas) {
+        await axios.delete(`${base}/tasks/${encodeURIComponent(String(f.channel).slice(5))}`, { headers, timeout: TIMEOUT }).catch(() => null);
+        await axios.delete(`${base}/faults/${encodeURIComponent(f._id)}`, { headers, timeout: TIMEOUT }).catch(() => null);
+    }
+    return fallas.length;
+}
+
+// Aplica nombre / clave / visibilidad en las redes PRINCIPALES (2.4 y 5 GHz).
+// Devuelve { estado: "aplicado" | "pendiente" | "error", mensaje, parametros, respuesta }
+async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }) {
+    const { base, headers } = cliente(hostAcs, tokenAcs);
+    // Validacion antes de tocar el router (WPA: 8-63 caracteres imprimibles; SSID: hasta 32)
+    const imprimible = /^[\x20-\x7E]+$/;
+    if (clave !== undefined && clave !== null && clave !== "") {
+        const c = String(clave);
+        if (c.length < 8 || c.length > 63) return { estado: "error", mensaje: "La contraseña del WiFi debe tener entre 8 y 63 caracteres", parametros: [] };
+        if (!imprimible.test(c)) return { estado: "error", mensaje: "La contraseña del WiFi no puede tener tildes, ñ ni emojis", parametros: [] };
+    }
+    if (ssid !== undefined && ssid !== null && ssid !== "" && (String(ssid).length > 32 || !imprimible.test(String(ssid)))) {
+        return { estado: "error", mensaje: "El nombre de la red debe tener hasta 32 caracteres, sin tildes ni ñ", parametros: [] };
+    }
+    const raiz = await leerRouter(hostAcs, tokenAcs, id);
+    if (!raiz) return { estado: "error", mensaje: "El router no está registrado en GenieACS", parametros: [] };
+    const objetivo = redesDelRouter(raiz).filter((r) => r.principal);
+    if (!objetivo.length) return { estado: "error", mensaje: "El router no informó redes WiFi", parametros: [] };
+
+    const parametros = [];
+    for (const r of objetivo) {
+        if (ssid) parametros.push([r.rutas.ssid, String(ssid), "xsd:string"]);
+        if (clave) for (const ruta of r.rutas.claves) parametros.push([ruta, String(clave), "xsd:string"]);
+        if (visible !== undefined && visible !== null && r.rutas.visible) parametros.push([r.rutas.visible, String(!!visible), "xsd:boolean"]);
+    }
+    if (!parametros.length) return { estado: "error", mensaje: "El router no tiene los parámetros necesarios para ese cambio", parametros };
+
+    const limpiadas = await limpiarTrabadas(hostAcs, tokenAcs, raiz._id);
+    const inicio = Date.now();
+    const resp = await axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=12000&connection_request`,
+        { name: "setParameterValues", parameterValues: parametros },
+        { headers, timeout: 20000, validateStatus: (s) => s === 200 || s === 202 });
+    const tarea = resp.data?._id || null;
+
+    if (resp.status === 202) {
+        let falla = null;
+        try {
+            const { data } = await axios.get(`${base}/faults/?query=${encodeURIComponent(JSON.stringify({ device: raiz._id }))}`, { headers, timeout: TIMEOUT });
+            falla = (Array.isArray(data) ? data : []).find((f) => (tarea ? String(f.channel || "").includes(tarea) : true) && (!f.timestamp || new Date(f.timestamp).getTime() >= inicio - 5000));
+        } catch (_e) { /* sin detalle */ }
+        if (falla) {
+            if (tarea) await axios.delete(`${base}/tasks/${tarea}`, { headers, timeout: TIMEOUT }).catch(() => null);
+            const motivo = falla.detail?.faultString || falla.message || falla.code || "falla desconocida";
+            return { estado: "error", mensaje: `El router rechazó el cambio: ${motivo}${falla.detail?.faultCode ? ` (código ${falla.detail.faultCode})` : ""}`, parametros, respuesta: resp.data, limpiadas };
+        }
+        return { estado: "pendiente", mensaje: "El router no respondió en este momento: el cambio quedó en cola y se aplicará cuando se conecte", parametros, respuesta: resp.data, limpiadas };
+    }
+
+    // Aplicado: se pide al router que reporte sus redes (solo del modelo que tiene)
+    const objeto = modeloDatos(raiz) === "Device" ? "Device.WiFi" : "InternetGatewayDevice.LANDevice.1.WLANConfiguration";
+    await axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=8000&connection_request`, { name: "refreshObject", objectName: objeto }, { headers, timeout: 15000, validateStatus: () => true }).catch(() => null);
+    return { estado: "aplicado", mensaje: "El router aplicó el cambio", parametros, respuesta: resp.data, limpiadas };
+}
+
+// Refresca la lista de equipos conectados pidiendo SOLO el modelo de datos del router
+async function refrescarHosts(hostAcs, tokenAcs, id) {
+    const { base, headers } = cliente(hostAcs, tokenAcs);
+    let raiz = null;
+    try {
+        raiz = await leerRouter(hostAcs, tokenAcs, id);
+    } catch (_e) { /* si no se sabe, se piden los dos como antes */ }
+    const modelo = modeloDatos(raiz);
+    // Con el _id real de GenieACS va codificado; si no se encontro, igual que antes (id tal cual)
+    const ruta = raiz?._id ? encodeURIComponent(raiz._id) : id;
+    const objetos = [
+        "Device.Hosts.HostNumberOfEntries", "Device.Hosts.Host",
+        "InternetGatewayDevice.LANDevice.1.Hosts.HostNumberOfEntries", "InternetGatewayDevice.LANDevice.1.Hosts.Host",
+    ].filter((o) => !modelo || o.startsWith(modelo + "."));
+    const respuestas = [];
+    for (const objectName of objetos) {
+        const r = await axios.post(`${base}/devices/${ruta}/tasks?connection_request`, { name: "refreshObject", objectName }, { headers, timeout: TIMEOUT, validateStatus: () => true }).catch((e) => ({ data: e.message }));
+        respuestas.push({ objectName, respuesta: r?.data });
+    }
+    return respuestas;
+}
+
+// =====================================================================================
+// Router de UN servicio (para clientes con varios servicios)
+// ID_EXTERNO_ONU es un dato que no siempre esta cargado en el servicio que el cliente elige (y
+// antes se tomaba el primero que apareciera en CUALQUIER servicio del cliente -> se podia cambiar
+// el WiFi del otro servicio). Con el N.º de servicio se busca el router de ESE servicio:
+//   1) id de GenieACS guardado en los personalizados del servicio
+//   2) id externo de la ONU en SmartOLT (si es un id de GenieACS)
+//   3) la SERIE de la ONU del servicio (SmartOLT) buscada en GenieACS  <- siempre esta y es unica
+//   4) ID_EXTERNO_ONU del cliente / "info" enviado, SOLO si el cliente tiene un unico servicio
+// =====================================================================================
+
+function parseSmartOlt(serializado) {
+    if (!serializado || typeof serializado !== "string") return {};
+    const out = {};
+    const re = /s:\d+:"([^"]+)";s:\d+:"([^"]*)"/g;
+    let m;
+    while ((m = re.exec(serializado)) !== null) out[m[1]] = m[2];
+    return out;
+}
+
+// Mismo criterio que consultas.js (isLongCandidate): un id de GenieACS es largo y con guiones
+function pareceIdAcs(valor) {
+    const s = String(valor || "").trim();
+    if (!s) return false;
+    if (s.includes("%252D") || s.includes("%2D")) return true;
+    return ((s.match(/-/g) || []).length >= 2 && s.length > 12) || (/[A-Za-z0-9].*-.*/.test(s) && s.length > 12);
+}
+
+// SmartOLT/MikroWisp: HWTC48797F92  ->  GenieACS: 4857544348797F92 (y al reves)
+function variantesSerie(serial) {
+    const sn = String(serial || "").trim().replace(/[\s-]/g, "");
+    if (!sn) return [];
+    const formas = new Set([sn, sn.toUpperCase()]);
+    const fab = /^([A-Za-z]{4})([0-9A-Fa-f]{8})$/.exec(sn);
+    if (fab) formas.add([...fab[1].toUpperCase()].map((c) => c.charCodeAt(0).toString(16).toUpperCase()).join("") + fab[2].toUpperCase());
+    const hex = /^([0-9A-Fa-f]{8})([0-9A-Fa-f]{8})$/.exec(sn);
+    if (hex) {
+        const letras = hex[1].match(/../g).map((h) => String.fromCharCode(parseInt(h, 16))).join("");
+        if (/^[A-Z]{4}$/.test(letras)) formas.add(letras + hex[2].toUpperCase());
+    }
+    return [...formas];
+}
+
+async function buscarPorSerie(hostAcs, tokenAcs, serial) {
+    const formas = variantesSerie(serial);
+    if (!formas.length) return null;
+    const { base, headers } = cliente(hostAcs, tokenAcs);
+    const q = encodeURIComponent(JSON.stringify({ $or: formas.map((f) => ({ "_deviceId._SerialNumber": f })) }));
+    try {
+        const { data } = await axios.get(`${base}/devices/?query=${q}&projection=_id,_lastInform`, { headers, timeout: TIMEOUT });
+        if (!Array.isArray(data) || !data.length) return null;
+        data.sort((a, b) => String(b._lastInform || "").localeCompare(String(a._lastInform || ""))); // el que reporto ultimo
+        return data[0]._id || null;
+    } catch (_e) {
+        return null;
+    }
+}
+
+// Devuelve { id, origen, servicio } o { error }
+async function resolverRouterServicio(ENV, { idservicio, idcliente, cedula, info }) {
+    const hostAcs = ENV?.HOST_ACS;
+    const tokenAcs = ENV?.TOKEN_SMARTOLT;
+    if (!hostAcs) return { error: "HOST_ACS no configurado" };
+    if (!idcliente && !cedula) return { error: "Para buscar por servicio se necesita idcliente o cedula" };
+
+    let data;
+    try {
+        ({ data } = await axios.post(`${ENV.HOST_CONSULTA}GetClientsDetails`, { token: ENV.TOKEN, ...(idcliente ? { idcliente: String(idcliente) } : { cedula: String(cedula) }) }, { timeout: TIMEOUT }));
+    } catch (e) {
+        data = e?.response?.data;
+    }
+    if (!data || data.estado !== "exito" || !Array.isArray(data.datos) || !data.datos.length) return { error: "No se encontró el cliente" };
+    const cli = data.datos[0];
+    const servicios = Array.isArray(cli.servicios) ? cli.servicios : [];
+    const servicio = servicios.find((s) => String(s.id) === String(idservicio).trim());
+    if (!servicio) return { error: `El servicio #${idservicio} no pertenece a ese cliente` };
+
+    const smart = parseSmartOlt(servicio.smartolt);
+    const candidatos = [];
+    try {
+        const pers = typeof servicio.personalizados === "string" ? JSON.parse(servicio.personalizados || "{}") : servicio.personalizados || {};
+        for (const valor of Object.values(pers || {})) {
+            if (valor && String(valor).trim() !== String(cli.nombre || "").trim() && pareceIdAcs(valor)) candidatos.push(["personalizados", String(valor).trim()]);
+        }
+    } catch (_e) { /* personalizados no es JSON */ }
+    if (pareceIdAcs(smart.onu_external_id)) candidatos.push(["smartolt", smart.onu_external_id]);
+
+    for (const [origen, id] of candidatos) {
+        const raiz = await leerRouter(hostAcs, tokenAcs, id).catch(() => null);
+        if (raiz?._id) return { id: raiz._id, origen, servicio };
+    }
+    if (smart.sn) {
+        const id = await buscarPorSerie(hostAcs, tokenAcs, smart.sn);
+        if (id) return { id, origen: "serie", servicio };
+    }
+    if (servicios.length === 1) {
+        for (const id of [cli.ID_EXTERNO_ONU, info].filter(Boolean)) {
+            const raiz = await leerRouter(hostAcs, tokenAcs, id).catch(() => null);
+            if (raiz?._id) return { id: raiz._id, origen: "cliente", servicio };
+        }
+    }
+    return { error: `No se encontró el router del servicio #${idservicio} en GenieACS (ni por su id ni por la serie ${smart.sn || "de la ONU"}). Puede estar apagado o sin TR-069.` };
+}
+
+module.exports = { aplicarWifi, refrescarHosts, limpiarTrabadas, redesDelRouter, modeloDatos, leerRouter, resolverRouterServicio, variantesSerie, buscarPorSerie };

@@ -446,8 +446,11 @@ const consultarGetClientsDetailsAllServices = async (cedula, tokenSystema, cfg) 
           }
         }
 
+        // La clave PPPoE y la comunidad SNMP no las necesita ningun bot: no se envian (si un
+        // mensaje del bot llegara a mostrar estos datos por error, al menos no expone credenciales)
+        const { ppppass, snmp_comunidad, ...srvSeguro } = srv;
         return {
-          ...srv,
+          ...srvSeguro,
           smartolt_parsed: parsed,
           personalizados_parsed,
         };

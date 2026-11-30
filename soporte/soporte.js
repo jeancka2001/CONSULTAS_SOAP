@@ -2,6 +2,7 @@ const { default: axios } = require("axios");
 const { Console } = require("console");
 const { CONNREFUSED } = require("dns");
 const https = require("https");
+const wifiAcs = require("./wifiAcs");
 
 const agent = new https.Agent({ rejectUnauthorized: false }); // ⚠️ Solo para entornos de prueba
 
@@ -305,44 +306,8 @@ console.log("id_external onu: ", info);
 
     // Servicio para actualizar los dispositivos conectados (no bloqueante si falla)
     try {
-      const queryact = `${hostACS}/devices/${infoNormalizado}/tasks?connection_request`;
-      const actroute = await axios.post(
-        queryact,
-        {
-          name: "refreshObject",
-          objectName: "Device.Hosts.HostNumberOfEntries",
-        },
-        { headers: commonHeaders, timeout: 15000 }
-      );
-      const queryact2 = `${hostACS}/devices/${infoNormalizado}/tasks?connection_request`;
-      const actroute2 = await axios.post(
-        queryact2,
-        {
-          name: "refreshObject",
-          objectName: "Device.Hosts.Host",
-        },
-        { headers: commonHeaders, timeout: 15000 }
-      );
-      const actroute3 = await axios.post(
-        queryact2,
-        {
-          name: "refreshObject",
-          objectName: "InternetGatewayDevice.LANDevice.1.Hosts.HostNumberOfEntries",
-        },
-        { headers: commonHeaders, timeout: 15000 }
-      );
-      const actroute4 = await axios.post(
-        queryact2,
-        {
-          name: "refreshObject",
-          objectName: "InternetGatewayDevice.LANDevice.1.Hosts.Host",
-        },
-        { headers: commonHeaders, timeout: 15000 }
-      );
-      console.log("Respuesta de refresco de dispositivos conectados:", actroute?.data ?? actroute);
-      console.log("Respuesta de refresco de dispositivos conectados (Host):", actroute2?.data ?? actroute2);
-      console.log("Respuesta de refresco IGD HostNumberOfEntries:", actroute3?.data ?? actroute3);
-      console.log("Respuesta de refresco IGD Host:", actroute4?.data ?? actroute4);
+      const refrescos = await wifiAcs.refrescarHosts(hostACS, tokenAcs, infoNormalizado);
+      console.log("Respuesta de refresco de dispositivos conectados:", refrescos);
     } catch (refreshErr) {
       console.warn("Advertencia: fallo al solicitar refresh de hosts (continuando):", refreshErr?.message || refreshErr);
     }
@@ -599,64 +564,16 @@ const Cambiarclave = async (datos, cfg) => {
       deviceId = info;
     }
 
-    const urlTaskQueued = `${hostAcsBase}/devices/${deviceId}/tasks`;
-    const urlTaskImmediate = `${hostAcsBase}/devices/${deviceId}/tasks?connection_request`;
-
-    const requestConfig = {
-      headers: {
-        "Content-Type": "application/json",
-        "X-Token": String(tokenAcs),
-      },
-      timeout: 15000,
-    };
-
-    const setBody = {
-      name: "setParameterValues",
-      parameterValues: [
-        [
-          "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.KeyPassphrase",
-          clave,
-          "xsd:string",
-        ],
-        [
-          "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.PreSharedKey",
-          clave,
-          "xsd:string",
-        ], 
-        [
-          "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.PreSharedKey.1.KeyPassphrase",
-          clave,
-          "xsd:string",
-        ],
-        [
-          "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.X_TP_PreSharedKey",
-          clave,
-          "xsd:string",
-        ],
-        [
-          "Device.WiFi.AccessPoint.1.Security.KeyPassphrase",
-          clave,
-          "xsd:string",
-        ],
-      ],
-    };
-
-    const { data: setResp } = await axios.post(urlTaskQueued, setBody, requestConfig);
-
-    const refreshBody = {
-      name: "refreshObject",
-      objectName: "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1",
-    };
-
-    let refreshResp = null;
-    let refreshOk = false;
-    try {
-      const { data } = await axios.post(urlTaskImmediate, refreshBody, requestConfig);
-      refreshResp = data;
-      refreshOk = true;
-    } catch (refreshErr) {
-      refreshResp = refreshErr?.response?.data || refreshErr?.message || "Error refrescando estado";
+    // Solo los parametros que ESTE router tiene, en sus redes principales (2.4 y 5 GHz).
+    // Antes: lista fija con PreSharedKey.1.PreSharedKey, X_TP_ y Device.* -> 9002 en routers como el GN630V.
+    const aplicado = await wifiAcs.aplicarWifi(hostAcsBase, tokenAcs, deviceId, { clave });
+    if (aplicado.estado === "error") {
+      return { estado: "001", mensaje: aplicado.mensaje, deviceId, total_parametros: aplicado.parametros.length };
     }
+    const setResp = aplicado.respuesta;
+    const refreshOk = aplicado.estado === "aplicado";
+    const refreshResp = aplicado.mensaje;
+    const setBody = { parameterValues: aplicado.parametros };
 
     let ticket = { creado: false };
     if (idcliente) {
@@ -748,49 +665,13 @@ const CambiarNombreSSID = async ({
     }
     if (!finalSSID) return { estado: "error", mensaje: "Ingrese un nombre para la red (no vacío)" };
 console.log("idonu: ", info)  
-    // 1) Cambiar nombre SSID (equivalente a namessi2)
-    const urlNombre = `${hostAcs}/devices/${info}/tasks`;
-    console.log("Llamando a URL de cambio de nombre SSID:", urlNombre);
-    const bodyNombre = {
-      name: "setParameterValues",
-      parameterValues: [
-        [
-          "Device.WiFi.SSID.*.SSID",
-          String(finalSSID),
-          "xsd:string",
-        ],
-        [
-          "InternetGatewayDevice.LANDevice.*.WLANConfiguration.*.SSID",
-          String(finalSSID),
-          "xsd:string",
-        ],
-      ],
-    };
-    console.log("Payload para cambio de nombre SSID:", bodyNombre);
-    const respNombre = await axios.post(urlNombre, bodyNombre, {
-      headers: {
-        "Content-Type": "application/json",
-        "X-Token": String(tokenAcs),
-      },
-      timeout: 15000,
-    });
-    console.log("Respuesta de cambio de nombre SSID:", respNombre?.data ?? respNombre);
-
-    // 2) Refrescar estado SSID (equivalente a refres2)
-    const urlRefres = `${hostAcs}/devices/${info}/tasks?connection_request`;
-    console.log("Llamando a URL de refresco de SSID:", urlRefres);
-    const bodyRefres = {
-      name: "refreshObject",
-      objectName: "Device.WiFi.SSID.1.SSID",
-    };
-    const respRefres = await axios.post(urlRefres, bodyRefres, {
-      headers: {
-        "Content-Type": "application/json",
-        "X-Token": String(tokenAcs),
-      },
-      timeout: 15000,
-    });
-    console.log("Respuesta de refresco de SSID:", respRefres?.data ?? respRefres);
+    // 1) Cambiar nombre SSID solo en las redes principales (2.4 y 5 GHz), con los parametros del modelo
+    const aplicado = await wifiAcs.aplicarWifi(hostAcs, tokenAcs, info, { ssid: finalSSID });
+    if (aplicado.estado === "error") {
+      return { estado: "001", mensaje: aplicado.mensaje };
+    }
+    const respNombre = { data: aplicado.respuesta };
+    const respRefres = { data: aplicado.mensaje };
 
     // 3) Ticket
     let ticket = { creado: false };

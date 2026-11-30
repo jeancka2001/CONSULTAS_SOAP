@@ -46,6 +46,21 @@ const {
   CambiarVisibilidadSSID,
   resincronizacion,
 } = require("./soporte/soporte");
+const wifiAcs = require("./soporte/wifiAcs");
+
+// Si llega idservicio (+ idcliente o cedula), el router se busca por ESE servicio y se usa como
+// "info". Asi funciona aunque el cliente tenga varios servicios o el ID_EXTERNO_ONU no este cargado
+// en ese servicio. Sin idservicio no cambia nada (se usa "info" como siempre).
+async function routerDelServicio(req, cuerpo) {
+  const b = cuerpo || req.body || {};
+  const idservicio = b.idservicio ?? b.id_servicio ?? b.service_id;
+  if (idservicio === undefined || idservicio === null || String(idservicio).trim() === "") return { ok: true };
+  const r = await wifiAcs.resolverRouterServicio(req.tenant?.config, { idservicio, idcliente: b.idcliente, cedula: b.cedula, info: b.info });
+  if (r.error) return { ok: false, mensaje: r.error };
+  console.log(`Router del servicio #${idservicio}: ${r.id} (por ${r.origen})`);
+  b.info = r.id;
+  return { ok: true, origen: r.origen, id: r.id };
+}
 const { VerPotentcia, RxEquipos, PotenciaZte } = require("./acs/acs");
 const { consultarCedulaLRSoft } = require("./utils/lrsoftsolution");
 const { guardarConciliacionPago } = require("./utils/conciliacion");
@@ -1309,7 +1324,10 @@ app.post("/cambiar_contra", validarIPyToken, async (req, res) => {
 
     // Admite payload en req.body.datosxlink o directamente en req.body
     const payload = req.body.datosxlink || req.body;
+    const porServicio = await routerDelServicio(req, payload);
+    if (!porServicio.ok) return res.status(200).json({ estado: "001", mensaje: porServicio.mensaje });
     const resultado = await Cambiarclave(payload, req.tenant?.config);
+    if (porServicio.origen) resultado.router_origen = porServicio.origen;
 console.log("Resultado de cambio de contraseña:", resultado);
     return res.status(200).json(resultado);
   } catch (error) {
@@ -1333,6 +1351,8 @@ app.post("/devices/conectados", validarIPyToken, async (req, res) => {
     console.log(`Petición recibida desde la IP: ${ip}`);
     console.log(`Hora de la peticion: ${new Date().toLocaleString()}`);
 
+    const porServicio = await routerDelServicio(req, req.body);
+    if (!porServicio.ok) return res.status(200).json({ estado: "001", mensaje: porServicio.mensaje, cantidad: 0, dispositivos: [] });
     const { info } = req.body;
     
     // Determinar identificador para rate limiting
@@ -1454,6 +1474,8 @@ app.post("/router/reiniciar", validarIPyToken, async (req, res) => {
 app.post("/wifi/ssid", validarIPyToken, async (req, res) => {
   console.log("Llamada a /wifi/ssid", req.body);
   try {
+    const porServicio = await routerDelServicio(req, req.body);
+    if (!porServicio.ok) return res.status(200).json({ estado: "001", mensaje: porServicio.mensaje });
     const { info, nombrered, sufijo, base, idcliente, nombre, movil } = req.body;
     if (!info || (!nombrered && !sufijo)) {
       return res.status(400).json({ estado: "error", mensaje: "info y (nombrered o sufijo) son requeridos" });
@@ -1471,6 +1493,8 @@ app.post("/wifi/ssid", validarIPyToken, async (req, res) => {
 app.post("/wifi/ssid/visibility", validarIPyToken, async (req, res) => {
   console.log("Llamada a /wifi/ssid/visibility", req.body);
   try {
+    const porServicio = await routerDelServicio(req, req.body);
+    if (!porServicio.ok) return res.status(200).json({ estado: "001", mensaje: porServicio.mensaje });
     const { info, visible } = req.body;
     if (!info) {
       return res.status(400).json({ estado: "error", mensaje: "info es requerido" });
