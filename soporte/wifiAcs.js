@@ -124,7 +124,18 @@ async function limpiarTrabadas(hostAcs, tokenAcs, id) {
         await axios.delete(`${base}/tasks/${encodeURIComponent(String(f.channel).slice(5))}`, { headers, timeout: TIMEOUT }).catch(() => null);
         await axios.delete(`${base}/faults/${encodeURIComponent(f._id)}`, { headers, timeout: TIMEOUT }).catch(() => null);
     }
-    return fallas.length;
+    // Tambien los cambios de WiFi que siguen EN COLA de intentos anteriores: si se dejan, el router los
+    // toma despues y una clave vieja puede pisar la nueva (paso con clientes que cambiaron varias veces).
+    let pendientes = [];
+    try {
+        const { data } = await axios.get(`${base}/tasks/?query=${encodeURIComponent(JSON.stringify({ device: id }))}`, { headers, timeout: TIMEOUT });
+        const esWifi = /WLANConfiguration|\.WiFi\.|KeyPassphrase|PreSharedKey|SSIDAdvertisement|\.SSID$/i;
+        pendientes = (Array.isArray(data) ? data : []).filter((t) => t.name === "setParameterValues" && (t.parameterValues || []).some((p) => esWifi.test(String((p && p[0]) || ""))));
+    } catch (_e) {
+        pendientes = [];
+    }
+    for (const t of pendientes) await axios.delete(`${base}/tasks/${encodeURIComponent(t._id)}`, { headers, timeout: TIMEOUT }).catch(() => null);
+    return fallas.length + pendientes.length;
 }
 
 // Aplica nombre / clave / visibilidad en las redes PRINCIPALES (2.4 y 5 GHz).
