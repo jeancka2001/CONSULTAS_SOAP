@@ -24,7 +24,7 @@ function logRequest(name, url, start, status, error = null) {
  */
 async function GetRouters(id, config) {
   ENV = config;
-  console.log("Configuración recibida en GetRouters:", ENV);
+  console.log("Configuración recibida en GetRouters:", { HOST_CONSULTA: ENV?.HOST_CONSULTA, TOKEN: ENV?.TOKEN ? "(configurado)" : null });
   const name = "GetRouters (Mikrowisp)";
   const url = `${ENV.HOST_CONSULTA}GetRouters`;
   console.log("URL construida para GetRouters:", url);
@@ -202,7 +202,7 @@ const Newtickte = async (parms, cfg) => {
 
   console.log("Parámetros recibidos en Newtickte:", parms);
   console.log("URL base para Newtickte:", ENV?.HOST_CONSULTA);
-  console.log("Token para Newtickte:", ENV?.TOKEN);
+  console.log("Token para Newtickte:", ENV?.TOKEN ? `(${String(ENV.TOKEN).length} caracteres)` : null);
   try {
     const url = ENV?.HOST_CONSULTA + "NewTicket";
     const token = ENV?.TOKEN;
@@ -211,7 +211,7 @@ const Newtickte = async (parms, cfg) => {
       ...parms,
       token: token || parms?.token,
     };
-    console.log("Payload construido para Newtickte:", payload);
+    console.log("Payload construido para Newtickte:", { ...payload, token: payload.token ? "(oculto)" : null });
     if (!payload?.token) {
       return { estado: "001", mensaje: "Token para NewTicket no configurado" };
     }
@@ -468,7 +468,7 @@ const reiniciarequipo = async (id, cfg) => {
     }
     const hostSmartOlt =ENV?.HOST_SMARTOLT;
     const tokenSmartOlt = ENV?.TOKEN_SMARTOLT;
-console.log("Configuración recibida en reiniciarequipo:", { hostSmartOlt, tokenSmartOlt });
+console.log("Configuración recibida en reiniciarequipo:", { hostSmartOlt, tokenSmartOlt: tokenSmartOlt ? "(configurado)" : null });
     if (!hostSmartOlt) {
       return { status: false, error: "HOST_SMARTOLT no configurado" };
     }
@@ -524,6 +524,20 @@ const CloseTicket = async (params, cfg) => {
   }
 };
 
+// Crea y cierra el ticket de un cambio de WiFi SIN hacer esperar a quien llamó (se invoca sin await):
+// el bot corta la llamada a los 30 s y el ticket no cambia lo que se le responde al cliente.
+function ticketCambioWifiEnFondo(bodyTicket, ENV, etiqueta) {
+  (async () => {
+    const crea = await Newtickte(bodyTicket, ENV);
+    const t = { creado: crea?.estado === "exito", idticket: crea?.idticket };
+    if (t.creado && t.idticket) {
+      const cierre = await CloseTicket({ idticket: String(t.idticket), motivo_cierre: bodyTicket.contenido }, ENV);
+      t.cerrado = cierre?.estado === "exito";
+    }
+    console.log(`${etiqueta}: ticket`, t);
+  })().catch((e) => console.error(`${etiqueta}: no se pudo crear/cerrar el ticket:`, e?.message || e));
+}
+
 const Cambiarclave = async (datos, cfg) => {
   const ENV = (cfg);
   try {
@@ -545,44 +559,26 @@ const Cambiarclave = async (datos, cfg) => {
     const movil = datos?.movil;
 
     const hostAcsBase = String(hostAcs).replace(/\/+$/, "");
-    const query = JSON.stringify({ _id: info });
-    let deviceId = info;
-
-    try {
-      const urlDevice = `${hostAcsBase}/devices/?query=${encodeURIComponent(query)}`;
-      const { data: dataDevice } = await axios.get(urlDevice, {
-        headers: {
-          "Content-Type": "application/json",
-          "X-Token": String(tokenAcs),
-        },
-        timeout: 15000,
-      });
-      if (Array.isArray(dataDevice) && dataDevice.length > 0 && dataDevice[0]?._id) {
-        deviceId = String(dataDevice[0]._id).trim();
-      }
-    } catch (_e) {
-      deviceId = info;
-    }
+    // leerRouter (dentro de aplicarWifi) ya busca el router por su _id en sus distintas formas: no se consulta antes.
+    const deviceId = info;
 
     // Solo los parametros que ESTE router tiene, en sus redes principales (2.4 y 5 GHz).
     // Antes: lista fija con PreSharedKey.1.PreSharedKey, X_TP_ y Device.* -> 9002 en routers como el GN630V.
-    const aplicado = await wifiAcs.aplicarWifi(hostAcsBase, tokenAcs, deviceId, { clave });
+    // Se responde apenas el router acepta (o deja en cola) la clave; el refresco y el ticket siguen en segundo plano.
+    const aplicado = await wifiAcs.aplicarWifi(hostAcsBase, tokenAcs, deviceId, { clave }, { refrescoEnFondo: true });
     if (aplicado.estado === "error") {
       return { estado: "001", mensaje: aplicado.mensaje, deviceId, total_parametros: aplicado.parametros.length };
     }
     const setResp = aplicado.respuesta;
     const refreshOk = aplicado.estado === "aplicado";
     const refreshResp = aplicado.mensaje;
-    const setBody = { parameterValues: aplicado.parametros };
 
-    let ticket = { creado: false };
     if (idcliente) {
       const hoy = new Date().toISOString().split("T")[0];
       const asunto = "cambios - Se ha realizado correctamente, se cambio la contrasena del wifi";
       const solicitante = `Speedman ${nombre || ""}`.trim();
       const contenido = `cambios - Se ha realizado correctamente, se cambio la contrasena del wifi (${movil || ""}), LA NUEVA CONTRASEÑA ES: ${clave}`;
-
-      const bodyTicket = {
+      ticketCambioWifiEnFondo({
         idcliente: String(idcliente),
         dp: 6,
         asunto,
@@ -591,31 +587,21 @@ const Cambiarclave = async (datos, cfg) => {
         turno: "TARDE",
         agendado: "RED SOCIAL",
         contenido,
-      };
-
-      const crea = await Newtickte(bodyTicket, ENV);
-      ticket = { creado: crea?.estado === "exito", idticket: crea?.idticket, respuesta: crea };
-
-      if (ticket.creado && ticket.idticket) {
-        const cierre = await CloseTicket(
-          { idticket: String(ticket.idticket), motivo_cierre: contenido },
-          ENV
-        );
-        ticket.cerrado = cierre?.estado === "exito";
-        ticket.cierre = cierre;
-      }
+      }, ENV, "Cambio de clave WiFi");
     }
 
+    // "000" = el router aplicó la clave; "000_parcial" = el router no respondió y la clave quedó en cola en GenieACS
+    // (se aplica cuando el router se conecte). El bot muestra un mensaje distinto para cada uno.
     return {
       estado: refreshOk ? "000" : "000_parcial",
       mensaje: refreshOk
         ? "Clave actualizada"
-        : "Clave encolada; refresh por connection_request no confirmado",
+        : "Clave encolada: se aplicará cuando el router se conecte",
       deviceId,
-      total_parametros: setBody.parameterValues.length,
+      total_parametros: aplicado.parametros.length,
       setResp,
       refreshResp,
-      ticket,
+      ticket: { programado: !!idcliente },
     };
   } catch (error) {
     if (error.response) {
@@ -655,7 +641,7 @@ const CambiarNombreSSID = async ({
 
     const hostAcs = ENV?.HOST_ACS ;
     const tokenAcs = ENV?.TOKEN_SMARTOLT;
-    console.log("Configuración recibida en CambiarNombreSSID:", { hostAcs, tokenAcs });
+    console.log("Configuración recibida en CambiarNombreSSID:", { hostAcs, tokenAcs: tokenAcs ? `(${String(tokenAcs).length} caracteres)` : null });
     if (!hostAcs) return { estado: "error", mensaje: "HOST_ACS no configurado" };
     if (!tokenAcs) return { estado: "error", mensaje: "TOKEN_SMARTOLT no configurado" };
 
@@ -666,22 +652,21 @@ const CambiarNombreSSID = async ({
     if (!finalSSID) return { estado: "error", mensaje: "Ingrese un nombre para la red (no vacío)" };
 console.log("idonu: ", info)  
     // 1) Cambiar nombre SSID solo en las redes principales (2.4 y 5 GHz), con los parametros del modelo
-    const aplicado = await wifiAcs.aplicarWifi(hostAcs, tokenAcs, info, { ssid: finalSSID });
+    const aplicado = await wifiAcs.aplicarWifi(hostAcs, tokenAcs, info, { ssid: finalSSID }, { refrescoEnFondo: true });
     if (aplicado.estado === "error") {
       return { estado: "001", mensaje: aplicado.mensaje };
     }
     const respNombre = { data: aplicado.respuesta };
     const respRefres = { data: aplicado.mensaje };
 
-    // 3) Ticket
-    let ticket = { creado: false };
+    // 3) Ticket (en segundo plano: no hace esperar al bot)
+    const ticket = { programado: !!idcliente };
     if (idcliente) {
       const hoy = new Date().toISOString().split('T')[0];
       const asunto = `cambios - Se ha realizado correctamente, se cambio el nombre a (${finalSSID})`;
       const solicitante = `Speedman  ${nombre || ''}`.trim();
       const contenido = `cambios - Se ha realizado correctamente, se cambio el nombre a (${finalSSID}) (${movil || ''})`;
-
-      const body = {
+      ticketCambioWifiEnFondo({
         idcliente: String(idcliente),
         dp: 6,
         asunto,
@@ -690,17 +675,7 @@ console.log("idonu: ", info)
         turno: "TARDE",
         agendado: "RED SOCIAL",
         contenido,
-      };
-console.log("Datos para creación de ticket cambio de nombre wifi:", body);
-      const crea = await Newtickte(body, ENV);
-
-      ticket = { creado: crea?.estado === "exito", idticket: crea?.idticket, respuesta: crea };
-
-      if (ticket.creado && ticket.idticket) {
-        const cierre = await CloseTicket({ idticket: String(ticket.idticket), motivo_cierre: contenido }, ENV);
-        ticket.cerrado = cierre?.estado === "exito";
-        ticket.cierre = cierre;
-      }
+      }, ENV, "Cambio de nombre WiFi");
     }
     console.log("Cambio nombre SSID:", {
       ssid: finalSSID,

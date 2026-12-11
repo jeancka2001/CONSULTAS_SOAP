@@ -140,7 +140,9 @@ async function limpiarTrabadas(hostAcs, tokenAcs, id) {
 
 // Aplica nombre / clave / visibilidad en las redes PRINCIPALES (2.4 y 5 GHz).
 // Devuelve { estado: "aplicado" | "pendiente" | "error", mensaje, parametros, respuesta }
-async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }) {
+// opciones.refrescoEnFondo: no espera el refreshObject (el cambio ya lo aplicó el router; solo actualiza lo que GenieACS
+// muestra). Lo usa el bot: la plataforma corta la llamada a los 30 s y el cliente veía un mensaje raro aunque la clave cambió.
+async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }, opciones = {}) {
     const { base, headers } = cliente(hostAcs, tokenAcs);
     // Validacion antes de tocar el router (WPA: 8-63 caracteres imprimibles; SSID: hasta 32)
     const imprimible = /^[\x20-\x7E]+$/;
@@ -188,7 +190,8 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }) {
 
     // Aplicado: se pide al router que reporte sus redes (solo del modelo que tiene)
     const objeto = modeloDatos(raiz) === "Device" ? "Device.WiFi" : "InternetGatewayDevice.LANDevice.1.WLANConfiguration";
-    await axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=8000&connection_request`, { name: "refreshObject", objectName: objeto }, { headers, timeout: 15000, validateStatus: () => true }).catch(() => null);
+    const refresco = axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=8000&connection_request`, { name: "refreshObject", objectName: objeto }, { headers, timeout: 15000, validateStatus: () => true }).catch(() => null);
+    if (!opciones.refrescoEnFondo) await refresco;
     return { estado: "aplicado", mensaje: "El router aplicó el cambio", parametros, respuesta: resp.data, limpiadas };
 }
 
