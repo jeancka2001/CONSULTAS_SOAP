@@ -185,7 +185,11 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }, opci
             const motivo = falla.detail?.faultString || falla.message || falla.code || "falla desconocida";
             return { estado: "error", mensaje: `El router rechazó el cambio: ${motivo}${falla.detail?.faultCode ? ` (código ${falla.detail.faultCode})` : ""}`, parametros, respuesta: resp.data, limpiadas };
         }
-        return { estado: "pendiente", mensaje: "El router no respondió en este momento: el cambio quedó en cola y se aplicará cuando se conecte", parametros, respuesta: resp.data, limpiadas };
+        // GenieACS explica en el texto del 202 por qué no se aplicó en el momento (ej. "Connection request error: ..."
+        // = no pudo contactar al router; "Task queued but not processed" = el router no terminó la sesión a tiempo).
+        const motivoAcs = resp.statusText || "";
+        console.log(`[aplicarWifi] ${raiz._id}: 202 de GenieACS (${Date.now() - inicio} ms) -> ${motivoAcs || "sin detalle"}`);
+        return { estado: "pendiente", mensaje: "El router no respondió en este momento: el cambio quedó en cola y se aplicará cuando se conecte", motivoAcs, tarea, parametros, respuesta: resp.data, limpiadas };
     }
 
     // Aplicado: se pide al router que reporte sus redes (solo del modelo que tiene)

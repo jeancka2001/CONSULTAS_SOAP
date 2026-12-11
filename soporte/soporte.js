@@ -598,6 +598,7 @@ const Cambiarclave = async (datos, cfg) => {
         ? "Clave actualizada"
         : "Clave encolada: se aplicará cuando el router se conecte",
       deviceId,
+      ...(refreshOk ? {} : { motivo_acs: aplicado.motivoAcs || null, tarea_acs: aplicado.tarea || null }),
       total_parametros: aplicado.parametros.length,
       setResp,
       refreshResp,

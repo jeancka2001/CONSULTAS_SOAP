@@ -289,7 +289,8 @@ const validarToken = async (req, res, next) => {
        WHERE at.token = ? AND at.is_active = 1 AND t.is_active = 1`,
       [token]
     );
-console.log("rows:", rows);
+    // Solo el tenant encontrado: theme trae credenciales (correo, WhatsApp, SmartOLT, MikroWisp) y NO se imprime.
+    console.log("Tenant del token:", rows.map((r) => ({ tenant_id: r.tenant_id, tenant_key: r.tenant_key, nombre: r.nombre_cliente })));
     if (rows.length === 0) {
       return res.status(403).json({ error: "Token inválido, inactivo o tenant deshabilitado" });
     }
