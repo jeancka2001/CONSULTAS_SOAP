@@ -613,7 +613,7 @@ const Cambiarclave = async (datos, cfg) => {
       };
     }
     if (error.request) {
-      return { estado: "001", mensaje: "No se pudo conectar con el servidor externo" };
+      return { estado: "001", mensaje: "No pudimos comunicarnos con su router en este momento. Intente de nuevo en unos minutos." };
     }
     return { estado: "001", mensaje: error?.message || "Error interno" };
   }

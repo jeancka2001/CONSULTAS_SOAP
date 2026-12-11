@@ -138,6 +138,39 @@ async function limpiarTrabadas(hostAcs, tokenAcs, id) {
     return fallas.length + pendientes.length;
 }
 
+// La llamada que crea la tarea no contestó a tiempo: busca la tarea de ESTE cambio (mismos parámetros, creada desde
+// "inicio") en la cola de GenieACS y las fallas recientes del router.
+//  - tarea en cola        -> "pendiente" (se aplica cuando el router se conecte)
+//  - falla del router     -> "error" con el motivo (y se borra la tarea para que no se reintente)
+//  - ni tarea ni falla    -> GenieACS ya la ejecutó, o no se pudo confirmar: "pendiente" sin tarea (no se promete que se aplicó)
+async function enQueQuedo(base, headers, deviceId, parametros, inicio, limpiadas) {
+    const rutas = parametros.map((p) => p[0]).sort().join("|");
+    let tareas = null;
+    let fallas = [];
+    try {
+        const { data } = await axios.get(`${base}/tasks/?query=${encodeURIComponent(JSON.stringify({ device: deviceId }))}`, { headers, timeout: TIMEOUT });
+        tareas = Array.isArray(data) ? data : [];
+    } catch (_e) { /* GenieACS sigue sin contestar */ }
+    try {
+        const { data } = await axios.get(`${base}/faults/?query=${encodeURIComponent(JSON.stringify({ device: deviceId }))}`, { headers, timeout: TIMEOUT });
+        fallas = Array.isArray(data) ? data : [];
+    } catch (_e) { /* sin detalle */ }
+    const reciente = (t) => !t || new Date(t).getTime() >= inicio - 5000;
+    const mia = (tareas || []).find((t) => t.name === "setParameterValues" && reciente(t.timestamp)
+        && (t.parameterValues || []).map((p) => p[0]).sort().join("|") === rutas);
+    const falla = fallas.find((f) => (mia ? String(f.channel || "").includes(mia._id) : String(f.channel || "").startsWith("task_")) && reciente(f.timestamp));
+    if (falla) {
+        if (mia) await axios.delete(`${base}/tasks/${mia._id}`, { headers, timeout: TIMEOUT }).catch(() => null);
+        const motivo = falla.detail?.faultString || falla.message || falla.code || "falla desconocida";
+        return { estado: "error", mensaje: `El router rechazó el cambio: ${motivo}${falla.detail?.faultCode ? ` (código ${falla.detail.faultCode})` : ""}`, parametros, limpiadas };
+    }
+    const motivoAcs = mia ? "GenieACS no respondió a tiempo; la tarea quedó en cola"
+        : tareas === null ? "GenieACS no respondió a tiempo y no se pudo revisar la cola"
+            : "GenieACS no respondió a tiempo; la tarea ya no está en cola (ejecutada)";
+    console.log(`[aplicarWifi] ${deviceId}: ${motivoAcs}${mia ? ` (${mia._id})` : ""}`);
+    return { estado: "pendiente", mensaje: "El router no respondió en este momento: el cambio quedó en cola y se aplicará cuando se conecte", motivoAcs, tarea: mia ? mia._id : null, parametros, limpiadas };
+}
+
 // Aplica nombre / clave / visibilidad en las redes PRINCIPALES (2.4 y 5 GHz).
 // Devuelve { estado: "aplicado" | "pendiente" | "error", mensaje, parametros, respuesta }
 // opciones.refrescoEnFondo: no espera el refreshObject (el cambio ya lo aplicó el router; solo actualiza lo que GenieACS
@@ -154,7 +187,13 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }, opci
     if (ssid !== undefined && ssid !== null && ssid !== "" && (String(ssid).length > 32 || !imprimible.test(String(ssid)))) {
         return { estado: "error", mensaje: "El nombre de la red debe tener hasta 32 caracteres, sin tildes ni ñ", parametros: [] };
     }
-    const raiz = await leerRouter(hostAcs, tokenAcs, id);
+    let raiz;
+    try {
+        raiz = await leerRouter(hostAcs, tokenAcs, id);
+    } catch (e) {
+        console.log(`[aplicarWifi] ${id}: GenieACS no respondió al leer el router -> ${e.code || ""} ${e.message}`);
+        return { estado: "error", mensaje: "No pudimos comunicarnos con su router en este momento. Intente de nuevo en unos minutos.", parametros: [] };
+    }
     if (!raiz) return { estado: "error", mensaje: "El router no está registrado en GenieACS", parametros: [] };
     const objetivo = redesDelRouter(raiz).filter((r) => r.principal);
     if (!objetivo.length) return { estado: "error", mensaje: "El router no informó redes WiFi", parametros: [] };
@@ -169,9 +208,18 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }, opci
 
     const limpiadas = await limpiarTrabadas(hostAcs, tokenAcs, raiz._id);
     const inicio = Date.now();
-    const resp = await axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=12000&connection_request`,
-        { name: "setParameterValues", parameterValues: parametros },
-        { headers, timeout: 20000, validateStatus: (s) => s === 200 || s === 202 });
+    let resp;
+    try {
+        resp = await axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=12000&connection_request`,
+            { name: "setParameterValues", parameterValues: parametros },
+            { headers, timeout: 20000, validateStatus: (s) => s === 200 || s === 202 });
+    } catch (e) {
+        if (e.response) throw e;
+        // GenieACS no contestó en 20 s (se quedó esperando al router). Pero guarda la tarea ANTES de llamar al router:
+        // el cambio puede estar en cola (o ya aplicado). Se pregunta en qué quedó en vez de decir "no se pudo".
+        console.log(`[aplicarWifi] ${raiz._id}: GenieACS no respondió en ${Date.now() - inicio} ms -> ${e.code || ""} ${e.message}`);
+        return await enQueQuedo(base, headers, raiz._id, parametros, inicio, limpiadas);
+    }
     const tarea = resp.data?._id || null;
 
     if (resp.status === 202) {
