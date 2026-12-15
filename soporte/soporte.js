@@ -161,6 +161,7 @@ console.log("Llamando a URL de resincronizacion:", url);
       headers: { "X-Token": token },
       httpsAgent: agent,
       proxy: false,
+      timeout: 120000, // antes sin limite; /resincronizacion responde a los 20 s y esto sigue en segundo plano
     });
     logRequest(name, url, start, status);
     console.log("Respuesta de resincronizacion:", data);

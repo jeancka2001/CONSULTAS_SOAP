@@ -566,11 +566,19 @@ app.post("/resincronizacion", validarIPyToken, async (req, res) => {
     return res.status(400).json({ error: "Servicios ID es requerido" });
   }
 
-  const detalleolt = await resincronizacion(
-    servicios_id,
-    req.tenant?.config
-  );
-  res.json(detalleolt);
+  // SmartOLT tarda en contestar el resync_config (a veces > 30 s) y la plataforma del bot corta la llamada a los
+  // 30 s: el chat mostraba la respuesta de OTRA API (la potencia de SmartOLT) y el flujo se detenia (15-dic-2026).
+  // Se espera hasta 20 s; si SmartOLT no termino, se responde "en curso" y la resincronizacion sigue en segundo plano.
+  const trabajo = resincronizacion(servicios_id, req.tenant?.config);
+  let reloj;
+  const limite = new Promise((ok) => { reloj = setTimeout(() => ok(null), 20000); });
+  const detalleolt = await Promise.race([trabajo, limite]);
+  clearTimeout(reloj);
+  if (detalleolt) return res.json(detalleolt);
+  trabajo
+    .then((r) => console.log(`Resincronizacion del servicio ${servicios_id} terminó después de responder:`, r))
+    .catch((e) => console.error(`Resincronizacion del servicio ${servicios_id} falló en segundo plano:`, e?.message || e));
+  return res.json({ estado: "000_parcial", status: true, mensaje: "Resincronización en curso: el equipo se reiniciará en unos minutos" });
 });
 
 
