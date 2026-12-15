@@ -30,6 +30,6 @@ asegurar_base node:alpine
 export DOCKER_BUILDKIT=0
 docker build -t djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION} -f Dockerfile . || { echo ">>> ERROR en docker build: no se genero ni se subio la imagen."; exit 1; }
 docker tag djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION} djmarret1992/soap_consulta:latest
-docker push djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION}
-docker push djmarret1992/soap_consulta:latest
-echo "tag: ${DOCKER_IMAGE_VERSION}"
+docker push djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION} || { echo ">>> ERROR: no se pudo subir djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION} a Docker Hub (429 = cupo agotado). La imagen quedo LOCAL: reintenta con: docker push djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION}"; exit 1; }
+docker push djmarret1992/soap_consulta:latest || { echo ">>> ERROR: no se pudo subir djmarret1992/soap_consulta:latest a Docker Hub (429 = cupo agotado). La imagen quedo LOCAL: reintenta con: docker push djmarret1992/soap_consulta:latest"; exit 1; }
+echo "tag: ${DOCKER_IMAGE_VERSION}  (subida OK, ya se puede usar en el server)"
