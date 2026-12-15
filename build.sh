@@ -14,7 +14,21 @@ fi
 
 echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin docker.io
 
-docker build -t djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION} -f Dockerfile .
+# Imagen base SIN gastar el cupo de Docker Hub (la cuenta compartida djmarret1992 tiene 200 descargas por hora y
+# se agota: 429 Too Many Requests). Mismo esquema que portal_clientes y chat_comnet: si ya esta local no hace nada;
+# si no, la baja del mirror publico de Google (mismas imagenes oficiales) y si falla, de Docker Hub.
+asegurar_base() {
+  local img="$1"
+  if docker image inspect "$img" >/dev/null 2>&1; then return 0; fi
+  if docker pull "mirror.gcr.io/library/$img" && docker tag "mirror.gcr.io/library/$img" "$img"; then return 0; fi
+  docker pull "$img"
+}
+asegurar_base node:alpine
+
+# Builder clasico: usa la base que ya esta en cache sin volver a consultar Docker Hub en cada build
+# (BuildKit resuelve el tag en Docker Hub siempre y eso cuenta como descarga). Este Dockerfile no usa BuildKit.
+export DOCKER_BUILDKIT=0
+docker build -t djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION} -f Dockerfile . || { echo ">>> ERROR en docker build: no se genero ni se subio la imagen."; exit 1; }
 docker tag djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION} djmarret1992/soap_consulta:latest
 docker push djmarret1992/soap_consulta:${DOCKER_IMAGE_VERSION}
 docker push djmarret1992/soap_consulta:latest
