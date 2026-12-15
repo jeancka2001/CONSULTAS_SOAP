@@ -705,121 +705,40 @@ console.log("idonu: ", info)
 };
 
 // Cambia la visibilidad del SSID (mostrar/ocultar) y refresca estado automáticamente
+// Visibilidad del WiFi por el MOTOR UNICO (wifiAcs.aplicarWifi, 15-dic-2026): solo las redes principales (2.4 y 5 GHz)
+// y solo si el router tiene ese parametro. Antes: comodin WLANConfiguration.*.SSIDAdvertisementEnabled (tocaba tambien
+// las redes de invitados) y, como el bot manda "true"/"false" como TEXTO, siempre alternaba en vez de usar lo pedido.
+// `visible`: true/false o "true"/"false"; si no viene, alterna segun la red principal.
 const CambiarVisibilidadSSID = async ({ info, visible }, cfg) => {
   const ENV = (cfg);
   try {
     if (!info) return { estado: "error", mensaje: "info es requerido" };
-
     const hostAcs = ENV?.HOST_ACS;
     const tokenAcs = ENV?.TOKEN_SMARTOLT;
     if (!hostAcs) return { estado: "error", mensaje: "HOST_ACS no configurado" };
     if (!tokenAcs) return { estado: "error", mensaje: "TOKEN_SMARTOLT no configurado" };
+    const hostAcsBase = String(hostAcs).replace(/\/+$/, "");
 
-    const urlDevices = `${hostAcs}/devices/?query=${encodeURIComponent(JSON.stringify({ _id: String(info) }))}&projection=${encodeURIComponent("InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSIDAdvertisementEnabled")}`;
-    const urlChange = `${hostAcs}/devices/${info}/tasks`;
-    const urlRefresh = `${hostAcs}/devices/${info}/tasks?connection_request`;
+    const raiz = await wifiAcs.leerRouter(hostAcsBase, tokenAcs, info);
+    if (!raiz) return { estado: "001", mensaje: "El router no está registrado en GenieACS" };
+    const principal = wifiAcs.redesDelRouter(raiz).find((r) => r.principal);
+    const actualVisible = principal ? principal.visible !== false : true;
+    const pedido = typeof visible === "boolean" ? visible : /^(true|false)$/i.test(String(visible ?? "").trim()) ? /^true$/i.test(String(visible).trim()) : null;
+    const nuevoVisible = pedido === null ? !actualVisible : pedido;
 
-    const requestConfig = {
-      headers: {
-        "Content-Type": "application/json",
-        "X-Token": String(tokenAcs),
-      },
-      timeout: 15000,
-    };
-
-    // 1) Leer visibilidad actual del equipo
-    const { data: devData } = await axios.get(urlDevices, requestConfig);
-    let root = null;
-    if (Array.isArray(devData)) {
-      const first = devData[0];
-      if (Array.isArray(first) && first.length && typeof first[0] === "object") {
-        root = first[0];
-      } else if (typeof first === "object") {
-        root = first;
-      }
-    } else if (typeof devData === "object" && devData) {
-      root = devData;
-    }
-
-    const actualVisible = Boolean(
-      root?.InternetGatewayDevice?.LANDevice?.["1"]?.WLANConfiguration?.["1"]?.SSIDAdvertisementEnabled?._value
-    );
-
-    // 2) Determinar nuevo estado (usa `visible` si viene; si no, alterna)
-    const nuevoVisible = typeof visible === "boolean" ? visible : !actualVisible;
-
-    // Validación de IP (dejar comentada por ahora)
-    // const clientIP = "";
-    // const cleanedIP = String(clientIP).replace(/\./g, "");
-    // const allowedFragment = "45224";
-    // if (!cleanedIP.startsWith(allowedFragment)) {
-    //   return { estado: "001", mensaje: "IP no autorizada", ip: clientIP };
-    // }
-
-    // 3) Cambiar visibilidad (equivalente a changessi)
-    const cambioResp = await axios.post(
-      urlChange,
-      {
-        name: "setParameterValues",
-        parameterValues: [
-          [
-            "InternetGatewayDevice.LANDevice.1.WLANConfiguration.*.SSIDAdvertisementEnabled",
-            String(nuevoVisible),
-            "xsd:boolean",
-          ],
-        ],
-      },
-      requestConfig
-    );
-
-    // 4) Refrescar estado (equivalente a refres2)
-    const refrescoResp = await axios.post(
-      urlRefresh,
-      {
-        name: "refreshObject",
-        objectName: "InternetGatewayDevice.LANDevice.1.WLANConfiguration.*.SSIDAdvertisementEnabled",
-      },
-      requestConfig
-    );
-
-    // 5) Verificar estado actualizado y devolver info util
-    const { data: verData } = await axios.get(urlDevices, requestConfig);
-    let verRoot = null;
-    if (Array.isArray(verData)) {
-      const first = verData[0];
-      if (Array.isArray(first) && first.length && typeof first[0] === "object") {
-        verRoot = first[0];
-      } else if (typeof first === "object") {
-        verRoot = first;
-      }
-    } else if (typeof verData === "object" && verData) {
-      verRoot = verData;
-    }
-
-    const actualizadoVisible = Boolean(
-      verRoot?.InternetGatewayDevice?.LANDevice?.["1"]?.WLANConfiguration?.["1"]?.SSIDAdvertisementEnabled?._value
-    );
-
-    let nombresTexto = null;
-    console.log("Cambio visibilidad SSID:", {
-      actualVisible,
-      nuevoVisible,
-      actualizadoVisible,
-      cambioResp: cambioResp?.data ?? cambioResp,
-      refrescoResp: refrescoResp?.data ?? refrescoResp,
-      _id: verRoot?._id || root?._id || null,
-      nombresTexto,
-    });
-
+    const aplicado = await wifiAcs.aplicarWifi(hostAcsBase, tokenAcs, raiz._id, { visible: nuevoVisible }, { refrescoEnFondo: true });
+    console.log("Cambio visibilidad SSID:", { _id: raiz._id, actualVisible, nuevoVisible, estado: aplicado.estado, mensaje: aplicado.mensaje });
+    if (aplicado.estado === "error") return { estado: "001", mensaje: aplicado.mensaje, _id: raiz._id };
     return {
       estado: "000",
       anterior: actualVisible,
       solicitado: nuevoVisible,
-      visible: actualizadoVisible,
-      cambioResp: cambioResp?.data ?? cambioResp,
-      refrescoResp: refrescoResp?.data ?? refrescoResp,
-      _id: verRoot?._id || root?._id || null,
-      nombresTexto,
+      visible: nuevoVisible,
+      resultado: aplicado.estado, // "aplicado" o "pendiente" (en cola hasta que el router se conecte)
+      cambioResp: aplicado.mensaje,
+      refrescoResp: aplicado.mensaje,
+      _id: raiz._id,
+      nombresTexto: null,
     };
   } catch (error) {
     if (error.response) {
@@ -831,6 +750,135 @@ const CambiarVisibilidadSSID = async ({ info, visible }, cfg) => {
     return { estado: "001", mensaje: error?.message || "Error interno" };
   }
 };
+
+// ANTES (hasta 15-dic-2026): comodin en todas las redes y lectura/refresco a mano. Se deja comentado como referencia.
+// const CambiarVisibilidadSSID_ANTES = async ({ info, visible }, cfg) => {
+//   const ENV = (cfg);
+//   try {
+//     if (!info) return { estado: "error", mensaje: "info es requerido" };
+//
+//     const hostAcs = ENV?.HOST_ACS;
+//     const tokenAcs = ENV?.TOKEN_SMARTOLT;
+//     if (!hostAcs) return { estado: "error", mensaje: "HOST_ACS no configurado" };
+//     if (!tokenAcs) return { estado: "error", mensaje: "TOKEN_SMARTOLT no configurado" };
+//
+//     const urlDevices = `${hostAcs}/devices/?query=${encodeURIComponent(JSON.stringify({ _id: String(info) }))}&projection=${encodeURIComponent("InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.SSIDAdvertisementEnabled")}`;
+//     const urlChange = `${hostAcs}/devices/${info}/tasks`;
+//     const urlRefresh = `${hostAcs}/devices/${info}/tasks?connection_request`;
+//
+//     const requestConfig = {
+//       headers: {
+//         "Content-Type": "application/json",
+//         "X-Token": String(tokenAcs),
+//       },
+//       timeout: 15000,
+//     };
+//
+//     // 1) Leer visibilidad actual del equipo
+//     const { data: devData } = await axios.get(urlDevices, requestConfig);
+//     let root = null;
+//     if (Array.isArray(devData)) {
+//       const first = devData[0];
+//       if (Array.isArray(first) && first.length && typeof first[0] === "object") {
+//         root = first[0];
+//       } else if (typeof first === "object") {
+//         root = first;
+//       }
+//     } else if (typeof devData === "object" && devData) {
+//       root = devData;
+//     }
+//
+//     const actualVisible = Boolean(
+//       root?.InternetGatewayDevice?.LANDevice?.["1"]?.WLANConfiguration?.["1"]?.SSIDAdvertisementEnabled?._value
+//     );
+//
+//     // 2) Determinar nuevo estado (usa `visible` si viene; si no, alterna)
+//     const nuevoVisible = typeof visible === "boolean" ? visible : !actualVisible;
+//
+//     // Validación de IP (dejar comentada por ahora)
+//     // const clientIP = "";
+//     // const cleanedIP = String(clientIP).replace(/\./g, "");
+//     // const allowedFragment = "45224";
+//     // if (!cleanedIP.startsWith(allowedFragment)) {
+//     //   return { estado: "001", mensaje: "IP no autorizada", ip: clientIP };
+//     // }
+//
+//     // 3) Cambiar visibilidad (equivalente a changessi)
+//     const cambioResp = await axios.post(
+//       urlChange,
+//       {
+//         name: "setParameterValues",
+//         parameterValues: [
+//           [
+//             "InternetGatewayDevice.LANDevice.1.WLANConfiguration.*.SSIDAdvertisementEnabled",
+//             String(nuevoVisible),
+//             "xsd:boolean",
+//           ],
+//         ],
+//       },
+//       requestConfig
+//     );
+//
+//     // 4) Refrescar estado (equivalente a refres2)
+//     const refrescoResp = await axios.post(
+//       urlRefresh,
+//       {
+//         name: "refreshObject",
+//         objectName: "InternetGatewayDevice.LANDevice.1.WLANConfiguration.*.SSIDAdvertisementEnabled",
+//       },
+//       requestConfig
+//     );
+//
+//     // 5) Verificar estado actualizado y devolver info util
+//     const { data: verData } = await axios.get(urlDevices, requestConfig);
+//     let verRoot = null;
+//     if (Array.isArray(verData)) {
+//       const first = verData[0];
+//       if (Array.isArray(first) && first.length && typeof first[0] === "object") {
+//         verRoot = first[0];
+//       } else if (typeof first === "object") {
+//         verRoot = first;
+//       }
+//     } else if (typeof verData === "object" && verData) {
+//       verRoot = verData;
+//     }
+//
+//     const actualizadoVisible = Boolean(
+//       verRoot?.InternetGatewayDevice?.LANDevice?.["1"]?.WLANConfiguration?.["1"]?.SSIDAdvertisementEnabled?._value
+//     );
+//
+//     let nombresTexto = null;
+//     console.log("Cambio visibilidad SSID:", {
+//       actualVisible,
+//       nuevoVisible,
+//       actualizadoVisible,
+//       cambioResp: cambioResp?.data ?? cambioResp,
+//       refrescoResp: refrescoResp?.data ?? refrescoResp,
+//       _id: verRoot?._id || root?._id || null,
+//       nombresTexto,
+//     });
+//
+//     return {
+//       estado: "000",
+//       anterior: actualVisible,
+//       solicitado: nuevoVisible,
+//       visible: actualizadoVisible,
+//       cambioResp: cambioResp?.data ?? cambioResp,
+//       refrescoResp: refrescoResp?.data ?? refrescoResp,
+//       _id: verRoot?._id || root?._id || null,
+//       nombresTexto,
+//     };
+//   } catch (error) {
+//     if (error.response) {
+//       return { estado: "001", mensaje: error.response.data || error.message, status: error.response.status };
+//     }
+//     if (error.request) {
+//       return { estado: "001", mensaje: "No se pudo conectar con el servidor externo" };
+//     }
+//     return { estado: "001", mensaje: error?.message || "Error interno" };
+//   }
+// };
+
 module.exports = {
   GetRouters,
   get_onu_details,

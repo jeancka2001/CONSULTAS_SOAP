@@ -82,7 +82,10 @@ function redesDelRouter(raiz) {
         redes.push({
             id: `igd-${k}`, indice: Number(k), ssid: v(w.SSID),
             habilitada: v(w.Enable) === null ? null : esVerdad(v(w.Enable)),
-            banda: banda(v(w.OperatingFrequencyBand) || v(w.X_HW_RFBand), canal, v(w.Standard), Number(k)),
+            visible: v(w.SSIDAdvertisementEnabled) === null ? null : esVerdad(v(w.SSIDAdvertisementEnabled)),
+            // solo para confirmar el cambio (muchos routers la devuelven vacia); NUNCA se devuelve al que llama
+            clave: v(w.KeyPassphrase) || v(psk?.KeyPassphrase) || v(w.X_TP_PreSharedKey) || null,
+            banda: banda(v(w.OperatingFrequencyBand) || v(w.X_HW_RFBand) || v(w.X_ZTE_COM_RFBand), canal, v(w.Standard), Number(k)),
             rutas: { ssid: `${ruta}.SSID`, visible: `${ruta}.SSIDAdvertisementEnabled`, claves },
         });
     }
@@ -96,6 +99,8 @@ function redesDelRouter(raiz) {
         redes.push({
             id: `tr181-${k}`, indice: Number(k), ssid: v(s.SSID),
             habilitada: v(s.Enable) === null ? null : esVerdad(v(s.Enable)),
+            visible: j && v(aps[j]?.SSIDAdvertisementEnabled) !== null ? esVerdad(v(aps[j].SSIDAdvertisementEnabled)) : null,
+            clave: (j && v(aps[j]?.Security?.KeyPassphrase)) || null,
             banda: banda(v(radio?.OperatingFrequencyBand), Number(v(radio?.Channel)) || null, v(radio?.OperatingStandards), 0),
             rutas: { ssid: `Device.WiFi.SSID.${k}.SSID`, visible: j ? `Device.WiFi.AccessPoint.${j}.SSIDAdvertisementEnabled` : null, claves: j ? [`Device.WiFi.AccessPoint.${j}.Security.KeyPassphrase`] : [] },
         });
@@ -147,9 +152,9 @@ function motivoRechazo(falla, parametros) {
     const tecnico = falla?.detail?.faultString || falla?.message || falla?.code || "falla desconocida";
     const cambioDeClave = (parametros || []).some((p) => RUTA_CLAVE.test(String((p && p[0]) || "")));
     if (cambioDeClave && /^(9002|9007)$/.test(String(codigo))) {
-        return `El equipo no aceptó esa contraseña. Pruebe con otra: que no repita muchas veces el mismo carácter o que combine letras y números (código ${codigo})`;
+        return { claveRechazada: true, mensaje: `El equipo no aceptó esa contraseña. Pruebe con otra: que no repita muchas veces el mismo carácter o que combine letras y números (código ${codigo})` };
     }
-    return `El router rechazó el cambio: ${tecnico}${codigo ? ` (código ${codigo})` : ""}`;
+    return { claveRechazada: false, mensaje: `El router rechazó el cambio: ${tecnico}${codigo ? ` (código ${codigo})` : ""}` };
 }
 
 // La llamada que crea la tarea no contestó a tiempo: busca la tarea de ESTE cambio (mismos parámetros, creada desde
@@ -175,7 +180,7 @@ async function enQueQuedo(base, headers, deviceId, parametros, inicio, limpiadas
     const falla = fallas.find((f) => (mia ? String(f.channel || "").includes(mia._id) : String(f.channel || "").startsWith("task_")) && reciente(f.timestamp));
     if (falla) {
         if (mia) await axios.delete(`${base}/tasks/${mia._id}`, { headers, timeout: TIMEOUT }).catch(() => null);
-        return { estado: "error", mensaje: motivoRechazo(falla, parametros), parametros, limpiadas };
+        return { estado: "error", tipo: "router", ...motivoRechazo(falla, parametros), parametros, limpiadas };
     }
     const motivoAcs = mia ? "GenieACS no respondió a tiempo; la tarea quedó en cola"
         : tareas === null ? "GenieACS no respondió a tiempo y no se pudo revisar la cola"
@@ -184,40 +189,69 @@ async function enQueQuedo(base, headers, deviceId, parametros, inicio, limpiadas
     return { estado: "pendiente", mensaje: "El router no respondió en este momento: el cambio quedó en cola y se aplicará cuando se conecte", motivoAcs, tarea: mia ? mia._id : null, parametros, limpiadas };
 }
 
-// Aplica nombre / clave / visibilidad en las redes PRINCIPALES (2.4 y 5 GHz).
-// Devuelve { estado: "aplicado" | "pendiente" | "error", mensaje, parametros, respuesta }
+// Nombre de la red de 5 GHz cuando solo se pide un nombre: el mismo con "_5G" al final (si ya lo trae, no se repite).
+// El SSID admite hasta 32 caracteres: se recorta el nombre para que el "_5G" siempre quepa.
+function nombre5G(ssid) {
+    const s = String(ssid || "").trim();
+    if (!s) return "";
+    if (/[_\-\s]?5\s*G$/i.test(s)) return s.slice(0, 32);
+    return `${s.slice(0, 29)}_5G`;
+}
+
+// MOTOR UNICO de cambios de WiFi (15-dic-2026): lo usan el bot (/cambiar_contra, /wifi/ssid, /wifi/ssid/visibility) y
+// /wifi/aplicar (app y portal admin por chat_comnet; portal cliente y app vieja por flasapi).
+// Aplica nombre / clave / visibilidad en las redes PRINCIPALES de cada banda (2.4 y 5 GHz) o en las que se elijan
+// (redes: ["igd-1", "igd-5", "tr181-1"...]). La CLAVE va igual a las dos redes; el NOMBRE de la de 5 GHz lleva "_5G"
+// al final salvo que se mande ssid5.
+// Devuelve { estado: "aplicado" | "pendiente" | "sin_confirmar" | "error", tipo (en error: validacion | no_encontrado |
+//   acs | router), mensaje, claveRechazada, parametros (¡traen la clave! no devolverlos tal cual), cambiadas, ... }
 // opciones.refrescoEnFondo: no espera el refreshObject (el cambio ya lo aplicó el router; solo actualiza lo que GenieACS
 // muestra). Lo usa el bot: la plataforma corta la llamada a los 30 s y el cliente veía un mensaje raro aunque la clave cambió.
-async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }, opciones = {}) {
+// opciones.confirmar: espera el refresco y vuelve a leer el router para comprobar el cambio (app y portal).
+async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible, redes: elegidas } = {}, opciones = {}) {
     const { base, headers } = cliente(hostAcs, tokenAcs);
-    // Validacion antes de tocar el router (WPA: 8-63 caracteres imprimibles; SSID: hasta 32)
+    // Validacion antes de tocar el router (WPA: 8-63 caracteres imprimibles; SSID: hasta 32). Se permiten claves solo de numeros.
     const imprimible = /^[\x20-\x7E]+$/;
-    if (clave !== undefined && clave !== null && clave !== "") {
-        const c = String(clave);
-        if (c.length < 8 || c.length > 63) return { estado: "error", mensaje: "La contraseña del WiFi debe tener entre 8 y 63 caracteres", parametros: [] };
-        if (!imprimible.test(c)) return { estado: "error", mensaje: "La contraseña del WiFi no puede tener tildes, ñ ni emojis", parametros: [] };
+    const invalido = (mensaje) => ({ estado: "error", tipo: "validacion", mensaje, parametros: [] });
+    const s = ssid === undefined || ssid === null ? "" : String(ssid).trim();
+    const s5 = ssid5 === undefined || ssid5 === null ? "" : String(ssid5).trim();
+    const c = clave === undefined || clave === null ? "" : String(clave);
+    const vis = visible === undefined || visible === null || visible === "" ? undefined
+        : visible === true || /^(true|1|si|sí)$/i.test(String(visible));
+    for (const [nombre, valor] of [["nombre", s], ["nombre de 5 GHz", s5]]) {
+        if (valor && (valor.length > 32 || !imprimible.test(valor))) return invalido(`El ${nombre} de la red debe tener hasta 32 caracteres, sin tildes ni ñ`);
     }
-    if (ssid !== undefined && ssid !== null && ssid !== "" && (String(ssid).length > 32 || !imprimible.test(String(ssid)))) {
-        return { estado: "error", mensaje: "El nombre de la red debe tener hasta 32 caracteres, sin tildes ni ñ", parametros: [] };
+    if (c) {
+        if (c.length < 8 || c.length > 63) return invalido("La contraseña del WiFi debe tener entre 8 y 63 caracteres");
+        if (!imprimible.test(c)) return invalido("La contraseña del WiFi no puede tener tildes, ñ ni emojis (solo letras, números y símbolos del teclado)");
+        if (c !== c.trim()) return invalido("La contraseña no puede empezar ni terminar con espacios");
     }
+    if (!s && !s5 && !c && vis === undefined) return invalido("No hay cambios para aplicar");
+
     let raiz;
     try {
         raiz = await leerRouter(hostAcs, tokenAcs, id);
     } catch (e) {
         console.log(`[aplicarWifi] ${id}: GenieACS no respondió al leer el router -> ${e.code || ""} ${e.message}`);
-        return { estado: "error", mensaje: "No pudimos comunicarnos con su router en este momento. Intente de nuevo en unos minutos.", parametros: [] };
+        return { estado: "error", tipo: "acs", mensaje: "No pudimos comunicarnos con su router en este momento. Intente de nuevo en unos minutos.", parametros: [] };
     }
-    if (!raiz) return { estado: "error", mensaje: "El router no está registrado en GenieACS", parametros: [] };
-    const objetivo = redesDelRouter(raiz).filter((r) => r.principal);
-    if (!objetivo.length) return { estado: "error", mensaje: "El router no informó redes WiFi", parametros: [] };
+    if (!raiz) return { estado: "error", tipo: "no_encontrado", mensaje: "El router no está registrado en GenieACS", parametros: [] };
+    const todas = redesDelRouter(raiz);
+    const conEleccion = Array.isArray(elegidas) && elegidas.length > 0;
+    const objetivo = conEleccion ? todas.filter((r) => elegidas.includes(r.id)) : todas.filter((r) => r.principal);
+    if (!objetivo.length) return conEleccion ? invalido("Elige al menos una red del router") : { estado: "error", tipo: "router", mensaje: "El router no informó redes WiFi", parametros: [] };
 
+    const nombreDe = (r) => (r.banda === "5 GHz" ? s5 || nombre5G(s) : s);
     const parametros = [];
     for (const r of objetivo) {
-        if (ssid) parametros.push([r.rutas.ssid, String(ssid), "xsd:string"]);
-        if (clave) for (const ruta of r.rutas.claves) parametros.push([ruta, String(clave), "xsd:string"]);
-        if (visible !== undefined && visible !== null && r.rutas.visible) parametros.push([r.rutas.visible, String(!!visible), "xsd:boolean"]);
+        const n = nombreDe(r);
+        if (n) parametros.push([r.rutas.ssid, n, "xsd:string"]);
+        if (c) for (const ruta of r.rutas.claves) parametros.push([ruta, c, "xsd:string"]);
+        if (vis !== undefined && r.rutas.visible) parametros.push([r.rutas.visible, String(vis), "xsd:boolean"]);
     }
-    if (!parametros.length) return { estado: "error", mensaje: "El router no tiene los parámetros necesarios para ese cambio", parametros };
+    if (!parametros.length) return { estado: "error", tipo: "router", mensaje: "El router no tiene los parámetros necesarios para ese cambio", parametros };
+    // Lo que se le pidio a cada red (sin la clave), para mostrarlo
+    const cambiadas = objetivo.map((r) => ({ id: r.id, banda: r.banda, ssid: nombreDe(r) || r.ssid, clave: !!c, visible: vis }));
 
     const limpiadas = await limpiarTrabadas(hostAcs, tokenAcs, raiz._id);
     const inicio = Date.now();
@@ -225,13 +259,13 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }, opci
     try {
         resp = await axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=12000&connection_request`,
             { name: "setParameterValues", parameterValues: parametros },
-            { headers, timeout: 20000, validateStatus: (s) => s === 200 || s === 202 });
+            { headers, timeout: 20000, validateStatus: (st) => st === 200 || st === 202 });
     } catch (e) {
         if (e.response) throw e;
         // GenieACS no contestó en 20 s (se quedó esperando al router). Pero guarda la tarea ANTES de llamar al router:
         // el cambio puede estar en cola (o ya aplicado). Se pregunta en qué quedó en vez de decir "no se pudo".
         console.log(`[aplicarWifi] ${raiz._id}: GenieACS no respondió en ${Date.now() - inicio} ms -> ${e.code || ""} ${e.message}`);
-        return await enQueQuedo(base, headers, raiz._id, parametros, inicio, limpiadas);
+        return { ...(await enQueQuedo(base, headers, raiz._id, parametros, inicio, limpiadas)), router: raiz._id, cambiadas };
     }
     const tarea = resp.data?._id || null;
 
@@ -243,20 +277,44 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }, opci
         } catch (_e) { /* sin detalle */ }
         if (falla) {
             if (tarea) await axios.delete(`${base}/tasks/${tarea}`, { headers, timeout: TIMEOUT }).catch(() => null);
-            return { estado: "error", mensaje: motivoRechazo(falla, parametros), parametros, respuesta: resp.data, limpiadas };
+            return { estado: "error", tipo: "router", ...motivoRechazo(falla, parametros), parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
         }
         // GenieACS explica en el texto del 202 por qué no se aplicó en el momento (ej. "Connection request error: ..."
         // = no pudo contactar al router; "Task queued but not processed" = el router no terminó la sesión a tiempo).
         const motivoAcs = resp.statusText || "";
         console.log(`[aplicarWifi] ${raiz._id}: 202 de GenieACS (${Date.now() - inicio} ms) -> ${motivoAcs || "sin detalle"}`);
-        return { estado: "pendiente", mensaje: "El router no respondió en este momento: el cambio quedó en cola y se aplicará cuando se conecte", motivoAcs, tarea, parametros, respuesta: resp.data, limpiadas };
+        return { estado: "pendiente", mensaje: "El router no respondió en este momento: el cambio quedó en cola y se aplicará cuando se conecte", motivoAcs, tarea, parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
     }
 
     // Aplicado: se pide al router que reporte sus redes (solo del modelo que tiene)
     const objeto = modeloDatos(raiz) === "Device" ? "Device.WiFi" : "InternetGatewayDevice.LANDevice.1.WLANConfiguration";
     const refresco = axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=8000&connection_request`, { name: "refreshObject", objectName: objeto }, { headers, timeout: 15000, validateStatus: () => true }).catch(() => null);
-    if (!opciones.refrescoEnFondo) await refresco;
-    return { estado: "aplicado", mensaje: "El router aplicó el cambio", parametros, respuesta: resp.data, limpiadas };
+    const extra = limpiadas ? ` Se quitaron ${limpiadas} tarea(s) anteriores (rechazadas o todavía en cola) para que no pisen este cambio.` : "";
+    if (!opciones.confirmar) {
+        if (!opciones.refrescoEnFondo) await refresco;
+        return { estado: "aplicado", mensaje: "El router aplicó el cambio", parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
+    }
+
+    // Confirmacion real: se lee de nuevo el router. El nombre siempre se puede comparar; la clave solo si el router la
+    // informa (muchos la devuelven vacia por seguridad).
+    await refresco;
+    const despues = await leerRouter(hostAcs, tokenAcs, raiz._id).catch(() => null);
+    const ahora = despues ? redesDelRouter(despues) : [];
+    const noCoincide = [];
+    for (const r of objetivo) {
+        const d = ahora.find((x) => x.id === r.id);
+        if (!d) continue;
+        const n = nombreDe(r);
+        if (n && d.ssid !== n) noCoincide.push(`${r.banda}: el nombre sigue siendo "${d.ssid}"`);
+        if (c && d.clave && d.clave !== c) noCoincide.push(`${r.banda}: la contraseña no cambió`);
+        if (vis !== undefined && d.visible !== null && d.visible !== vis) noCoincide.push(`${r.banda}: la visibilidad no cambió`);
+    }
+    if (noCoincide.length) {
+        return { estado: "sin_confirmar", mensaje: `GenieACS dice que el router aceptó la orden, pero al leerlo de nuevo: ${noCoincide.join("; ")}. Algunos modelos aplican el cambio recién al reiniciarse o necesitan otro parámetro.${extra}`, parametros, limpiadas, router: raiz._id, cambiadas };
+    }
+    const confirmado = despues && (s || s5 || vis !== undefined) ? " Se leyó el router de nuevo y quedó igual a lo pedido." : "";
+    const sinLeerClave = c && objetivo.every((r) => !ahora.find((x) => x.id === r.id)?.clave) ? " (Este router no informa la contraseña, por eso no se puede leer para confirmarla: pruébala desde un celular.)" : "";
+    return { estado: "aplicado", mensaje: `El router aplicó el cambio.${confirmado}${sinLeerClave}${extra}`, parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
 }
 
 // Refresca la lista de equipos conectados pidiendo SOLO el modelo de datos del router

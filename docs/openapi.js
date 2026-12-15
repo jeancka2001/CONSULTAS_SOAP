@@ -525,6 +525,26 @@ module.exports = {
         example: { info: "ZTEGC1234567", visible: true },
       }),
     },
+    "/wifi/aplicar": {
+      post: op({
+        tag: "WiFi / Router",
+        summary: "Endpoint único de cambios de WiFi (nombre, clave, visibilidad) en 2.4 y 5 GHz",
+        body: obj(
+          {
+            info: str("ID del router en GenieACS (o mandar idservicio)"),
+            idservicio: str("N.º de servicio: busca el router del servicio"),
+            ssid: str("Nuevo nombre; la red de 5 GHz lleva \"_5G\" al final"),
+            ssid5: str("Nombre propio para la red de 5 GHz (opcional)"),
+            clave: str("Nueva contraseña (8-63, se aplica a las dos redes)"),
+            visible: bool("true = visible, false = oculta"),
+            confirmar: bool("true = vuelve a leer el router para confirmar (más lento)"),
+          },
+          []
+        ),
+        example: { info: "00259E-HG8145X6%2D10-485754434A0100AF", clave: "Speed2026wifi" },
+        responses: { 400: errorSimple({ estado: "error", mensaje: "La contraseña del WiFi debe tener entre 8 y 63 caracteres" }) },
+      }),
+    },
 
     // ───────────── Verificación ─────────────
     "/token/generar": {
