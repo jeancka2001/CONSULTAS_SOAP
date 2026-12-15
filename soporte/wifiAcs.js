@@ -147,6 +147,14 @@ async function limpiarTrabadas(hostAcs, tokenAcs, id) {
 // ("Internal error") no le sirve al cliente: algunos routers (Huawei V5R022) no aceptan ciertas claves
 // (p. ej. 99999999999999995123). Se explica que pruebe otra; el codigo queda al final para soporte.
 const RUTA_CLAVE = /KeyPassphrase|PreSharedKey/i;
+// Deja en el log el detalle que mando el router ANTES de borrar la tarea: al borrar la tarea GenieACS borra tambien
+// su falla y se pierde que parametro rechazo (SetParameterValuesFault). El detalle solo trae nombres y codigos, no valores.
+function registrarFalla(deviceId, falla, parametros) {
+    try {
+        const rutas = (parametros || []).map((p) => (p && p[0]) || "").join(", ");
+        console.log(`[aplicarWifi] ${deviceId}: el router rechazo el cambio -> ${JSON.stringify({ code: falla?.code, message: falla?.message, detail: falla?.detail })} | parametros: ${rutas}`);
+    } catch (_e) { /* solo log */ }
+}
 function motivoRechazo(falla, parametros) {
     const codigo = falla?.detail?.faultCode || null;
     const tecnico = falla?.detail?.faultString || falla?.message || falla?.code || "falla desconocida";
@@ -179,6 +187,7 @@ async function enQueQuedo(base, headers, deviceId, parametros, inicio, limpiadas
         && (t.parameterValues || []).map((p) => p[0]).sort().join("|") === rutas);
     const falla = fallas.find((f) => (mia ? String(f.channel || "").includes(mia._id) : String(f.channel || "").startsWith("task_")) && reciente(f.timestamp));
     if (falla) {
+        registrarFalla(deviceId, falla, parametros);
         if (mia) await axios.delete(`${base}/tasks/${mia._id}`, { headers, timeout: TIMEOUT }).catch(() => null);
         return { estado: "error", tipo: "router", ...motivoRechazo(falla, parametros), parametros, limpiadas };
     }
@@ -276,6 +285,7 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
             falla = (Array.isArray(data) ? data : []).find((f) => (tarea ? String(f.channel || "").includes(tarea) : true) && (!f.timestamp || new Date(f.timestamp).getTime() >= inicio - 5000));
         } catch (_e) { /* sin detalle */ }
         if (falla) {
+            registrarFalla(raiz._id, falla, parametros);
             if (tarea) await axios.delete(`${base}/tasks/${tarea}`, { headers, timeout: TIMEOUT }).catch(() => null);
             return { estado: "error", tipo: "router", ...motivoRechazo(falla, parametros), parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
         }
