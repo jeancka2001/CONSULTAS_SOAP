@@ -251,34 +251,52 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
     if (!objetivo.length) return conEleccion ? invalido("Elige al menos una red del router") : { estado: "error", tipo: "router", mensaje: "El router no informó redes WiFi", parametros: [] };
 
     const nombreDe = (r) => (r.banda === "5 GHz" ? s5 || nombre5G(s) : s);
-    const parametros = [];
-    for (const r of objetivo) {
-        const n = nombreDe(r);
-        if (n) parametros.push([r.rutas.ssid, n, "xsd:string"]);
-        if (c) for (const ruta of r.rutas.claves) parametros.push([ruta, c, "xsd:string"]);
-        if (vis !== undefined && r.rutas.visible) parametros.push([r.rutas.visible, String(vis), "xsd:boolean"]);
+    // Que rutas de CLAVE se mandan por red. Primero todas las que el router tiene (asi cambia en la mayoria de modelos).
+    // Si el router rechaza la orden (9002/9007) se reintenta con UNA sola ruta por red: el Huawei HG8145X6 (V5R022)
+    // rechaza WLANConfiguration.N.KeyPassphrase con "Internal error" y acepta PreSharedKey.1.KeyPassphrase; como la
+    // orden es atomica, rechazaba TODO el cambio aunque la clave fuera buena (probado a mano el 15-dic-2026).
+    const unaRuta = (patron) => (r) => { const x = r.rutas.claves.filter((k) => patron.test(k)); return x.length ? [x[0]] : r.rutas.claves.slice(0, 1); };
+    const armar = (rutasClave) => {
+        const ps = [];
+        for (const r of objetivo) {
+            const n = nombreDe(r);
+            if (n) ps.push([r.rutas.ssid, n, "xsd:string"]);
+            if (c) for (const ruta of rutasClave(r)) ps.push([ruta, c, "xsd:string"]);
+            if (vis !== undefined && r.rutas.visible) ps.push([r.rutas.visible, String(vis), "xsd:boolean"]);
+        }
+        return ps;
+    };
+    const intentos = [];
+    for (const elegir of [(r) => r.rutas.claves, unaRuta(/PreSharedKey\.1\.KeyPassphrase$/), unaRuta(/WLANConfiguration\.\d+\.KeyPassphrase$/)]) {
+        const ps = armar(elegir);
+        const firma = ps.map((x) => x[0]).join("|");
+        if (!intentos.some((o) => o.firma === firma)) intentos.push({ ps, firma });
+        if (!c) break; // sin clave no hay nada que variar
     }
+    let parametros = intentos[0].ps;
     if (!parametros.length) return { estado: "error", tipo: "router", mensaje: "El router no tiene los parámetros necesarios para ese cambio", parametros };
     // Lo que se le pidio a cada red (sin la clave), para mostrarlo
     const cambiadas = objetivo.map((r) => ({ id: r.id, banda: r.banda, ssid: nombreDe(r) || r.ssid, clave: !!c, visible: vis }));
 
     const limpiadas = await limpiarTrabadas(hostAcs, tokenAcs, raiz._id);
-    const inicio = Date.now();
     let resp;
-    try {
-        resp = await axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=12000&connection_request`,
-            { name: "setParameterValues", parameterValues: parametros },
-            { headers, timeout: 20000, validateStatus: (st) => st === 200 || st === 202 });
-    } catch (e) {
-        if (e.response) throw e;
-        // GenieACS no contestó en 20 s (se quedó esperando al router). Pero guarda la tarea ANTES de llamar al router:
-        // el cambio puede estar en cola (o ya aplicado). Se pregunta en qué quedó en vez de decir "no se pudo".
-        console.log(`[aplicarWifi] ${raiz._id}: GenieACS no respondió en ${Date.now() - inicio} ms -> ${e.code || ""} ${e.message}`);
-        return { ...(await enQueQuedo(base, headers, raiz._id, parametros, inicio, limpiadas)), router: raiz._id, cambiadas };
-    }
-    const tarea = resp.data?._id || null;
-
-    if (resp.status === 202) {
+    for (let k = 0; k < intentos.length; k++) {
+        parametros = intentos[k].ps;
+        if (k > 0) console.log(`[aplicarWifi] ${raiz._id}: reintento ${k} con una sola ruta de clave por red -> ${parametros.map((x) => x[0]).join(", ")}`);
+        const inicio = Date.now();
+        try {
+            resp = await axios.post(`${base}/devices/${encodeURIComponent(raiz._id)}/tasks?timeout=12000&connection_request`,
+                { name: "setParameterValues", parameterValues: parametros },
+                { headers, timeout: 20000, validateStatus: (st) => st === 200 || st === 202 });
+        } catch (e) {
+            if (e.response) throw e;
+            // GenieACS no contestó en 20 s (se quedó esperando al router). Pero guarda la tarea ANTES de llamar al router:
+            // el cambio puede estar en cola (o ya aplicado). Se pregunta en qué quedó en vez de decir "no se pudo".
+            console.log(`[aplicarWifi] ${raiz._id}: GenieACS no respondió en ${Date.now() - inicio} ms -> ${e.code || ""} ${e.message}`);
+            return { ...(await enQueQuedo(base, headers, raiz._id, parametros, inicio, limpiadas)), router: raiz._id, cambiadas };
+        }
+        if (resp.status !== 202) break; // 200 = el router lo aplico
+        const tarea = resp.data?._id || null;
         let falla = null;
         try {
             const { data } = await axios.get(`${base}/faults/?query=${encodeURIComponent(JSON.stringify({ device: raiz._id }))}`, { headers, timeout: TIMEOUT });
@@ -287,7 +305,9 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
         if (falla) {
             registrarFalla(raiz._id, falla, parametros);
             if (tarea) await axios.delete(`${base}/tasks/${tarea}`, { headers, timeout: TIMEOUT }).catch(() => null);
-            return { estado: "error", tipo: "router", ...motivoRechazo(falla, parametros), parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
+            const motivo = motivoRechazo(falla, parametros);
+            if (motivo.claveRechazada && k < intentos.length - 1) continue; // probar con otra ruta de clave
+            return { estado: "error", tipo: "router", ...motivo, parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
         }
         // GenieACS explica en el texto del 202 por qué no se aplicó en el momento (ej. "Connection request error: ..."
         // = no pudo contactar al router; "Task queued but not processed" = el router no terminó la sesión a tiempo).
