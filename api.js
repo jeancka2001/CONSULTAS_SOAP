@@ -246,6 +246,25 @@ ORDER BY t.tenant_key;`
   }
 }
 
+// La lista blanca acepta IPs exactas y RANGOS IPv4 (CIDR, ej. "172.16.0.0/12"): los contenedores del mismo server
+// (chat_comnet, flasapi) llaman a CONSULTAS por la red interna de Docker (http://soap:5000) porque por la IP publica
+// no hay vuelta (hairpin NAT), y su IP interna cambia cada vez que se recrea el contenedor.
+const ipANumero = (ip) => {
+  const p = String(ip).split(".");
+  if (p.length !== 4 || p.some((x) => !/^\d{1,3}$/.test(x) || Number(x) > 255)) return null;
+  return p.reduce((n, x) => n * 256 + Number(x), 0);
+};
+const ipEnLista = (ip, lista) => (Array.isArray(lista) ? lista : []).some((e) => {
+  const entrada = String(e || "").trim();
+  if (!entrada) return false;
+  if (!entrada.includes("/")) return entrada === ip;
+  const [red, bitsTxt] = entrada.split("/");
+  const bits = Number(bitsTxt), a = ipANumero(ip), b = ipANumero(red);
+  if (a === null || b === null || !Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  const bloque = 2 ** (32 - bits);
+  return Math.floor(a / bloque) === Math.floor(b / bloque);
+});
+
 const validarIP = (req, res, next) => {
   const fwd = req.headers["x-forwarded-for"];
   let ip = (typeof fwd === "string" ? fwd.split(",")[0] : (Array.isArray(fwd) ? fwd[0] : null)) || req.socket.remoteAddress || "";
@@ -254,11 +273,11 @@ const validarIP = (req, res, next) => {
   // Resolver posible tenant antes del token: permitir cabecera 'x-tenant-id'
   const preTenantKey = req.headers["x-tenant-id"] || req.tenant?.id;
   console.log(`🔐 Verificando IP: ${ip} para tenant: ${preTenantKey}`);
-  if (WHITELIST_IPS.global?.includes(ip)) {
+  if (ipEnLista(ip, WHITELIST_IPS.global)) {
     return next();
   }
   const tenantSpecificIPs = WHITELIST_IPS.tenants?.[preTenantKey] || [];
-  if (tenantSpecificIPs.includes(ip)) {
+  if (ipEnLista(ip, tenantSpecificIPs)) {
     return next();
   }
 
@@ -266,7 +285,7 @@ const validarIP = (req, res, next) => {
   const tenantCfg = req.tenant?.config || (TENANTS_CONFIG?.default || {});
   const allowedTenantIps = tenantCfg.allowedIps || [];
 
-  if (allowedTenantIps.includes(ip)) {
+  if (ipEnLista(ip, allowedTenantIps)) {
     return next();
   }
 
