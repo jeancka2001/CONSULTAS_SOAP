@@ -138,6 +138,20 @@ async function limpiarTrabadas(hostAcs, tokenAcs, id) {
     return fallas.length + pendientes.length;
 }
 
+// El router rechazo el cambio. Si se estaba cambiando la CLAVE y el codigo es 9002/9007, el motivo tecnico
+// ("Internal error") no le sirve al cliente: algunos routers (Huawei V5R022) no aceptan ciertas claves
+// (p. ej. 99999999999999995123). Se explica que pruebe otra; el codigo queda al final para soporte.
+const RUTA_CLAVE = /KeyPassphrase|PreSharedKey/i;
+function motivoRechazo(falla, parametros) {
+    const codigo = falla?.detail?.faultCode || null;
+    const tecnico = falla?.detail?.faultString || falla?.message || falla?.code || "falla desconocida";
+    const cambioDeClave = (parametros || []).some((p) => RUTA_CLAVE.test(String((p && p[0]) || "")));
+    if (cambioDeClave && /^(9002|9007)$/.test(String(codigo))) {
+        return `El equipo no aceptó esa contraseña. Pruebe con otra: que no repita muchas veces el mismo carácter o que combine letras y números (código ${codigo})`;
+    }
+    return `El router rechazó el cambio: ${tecnico}${codigo ? ` (código ${codigo})` : ""}`;
+}
+
 // La llamada que crea la tarea no contestó a tiempo: busca la tarea de ESTE cambio (mismos parámetros, creada desde
 // "inicio") en la cola de GenieACS y las fallas recientes del router.
 //  - tarea en cola        -> "pendiente" (se aplica cuando el router se conecte)
@@ -161,8 +175,7 @@ async function enQueQuedo(base, headers, deviceId, parametros, inicio, limpiadas
     const falla = fallas.find((f) => (mia ? String(f.channel || "").includes(mia._id) : String(f.channel || "").startsWith("task_")) && reciente(f.timestamp));
     if (falla) {
         if (mia) await axios.delete(`${base}/tasks/${mia._id}`, { headers, timeout: TIMEOUT }).catch(() => null);
-        const motivo = falla.detail?.faultString || falla.message || falla.code || "falla desconocida";
-        return { estado: "error", mensaje: `El router rechazó el cambio: ${motivo}${falla.detail?.faultCode ? ` (código ${falla.detail.faultCode})` : ""}`, parametros, limpiadas };
+        return { estado: "error", mensaje: motivoRechazo(falla, parametros), parametros, limpiadas };
     }
     const motivoAcs = mia ? "GenieACS no respondió a tiempo; la tarea quedó en cola"
         : tareas === null ? "GenieACS no respondió a tiempo y no se pudo revisar la cola"
@@ -230,8 +243,7 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, clave, visible }, opci
         } catch (_e) { /* sin detalle */ }
         if (falla) {
             if (tarea) await axios.delete(`${base}/tasks/${tarea}`, { headers, timeout: TIMEOUT }).catch(() => null);
-            const motivo = falla.detail?.faultString || falla.message || falla.code || "falla desconocida";
-            return { estado: "error", mensaje: `El router rechazó el cambio: ${motivo}${falla.detail?.faultCode ? ` (código ${falla.detail.faultCode})` : ""}`, parametros, respuesta: resp.data, limpiadas };
+            return { estado: "error", mensaje: motivoRechazo(falla, parametros), parametros, respuesta: resp.data, limpiadas };
         }
         // GenieACS explica en el texto del 202 por qué no se aplicó en el momento (ej. "Connection request error: ..."
         // = no pudo contactar al router; "Task queued but not processed" = el router no terminó la sesión a tiempo).
