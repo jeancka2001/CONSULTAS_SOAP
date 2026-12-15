@@ -78,6 +78,10 @@ function redesDelRouter(raiz) {
         if (tiene(psk, "KeyPassphrase") && escribible(psk.KeyPassphrase)) claves.push(`${ruta}.PreSharedKey.1.KeyPassphrase`);
         if (tiene(w, "X_TP_PreSharedKey") && escribible(w.X_TP_PreSharedKey)) claves.push(`${ruta}.X_TP_PreSharedKey`);
         if (!claves.length) claves.push(`${ruta}.KeyPassphrase`);
+        // Para los reintentos: las rutas estandar aunque GenieACS aun no las tenga leidas (solo guarda lo que el router
+        // le informo; si solo conocia KeyPassphrase, un Huawei que la rechaza no tenia alternativa)
+        const candidatas = [`${ruta}.PreSharedKey.1.KeyPassphrase`, `${ruta}.KeyPassphrase`];
+        if (tiene(w, "X_TP_PreSharedKey")) candidatas.push(`${ruta}.X_TP_PreSharedKey`);
         const canal = Number(v(w.Channel)) || null;
         redes.push({
             id: `igd-${k}`, indice: Number(k), ssid: v(w.SSID),
@@ -86,7 +90,7 @@ function redesDelRouter(raiz) {
             // solo para confirmar el cambio (muchos routers la devuelven vacia); NUNCA se devuelve al que llama
             clave: v(w.KeyPassphrase) || v(psk?.KeyPassphrase) || v(w.X_TP_PreSharedKey) || null,
             banda: banda(v(w.OperatingFrequencyBand) || v(w.X_HW_RFBand) || v(w.X_ZTE_COM_RFBand), canal, v(w.Standard), Number(k)),
-            rutas: { ssid: `${ruta}.SSID`, visible: `${ruta}.SSIDAdvertisementEnabled`, claves },
+            rutas: { ssid: `${ruta}.SSID`, visible: `${ruta}.SSIDAdvertisementEnabled`, claves, candidatas },
         });
     }
     const ssids = raiz?.Device?.WiFi?.SSID;
@@ -96,13 +100,17 @@ function redesDelRouter(raiz) {
         const s = ssids[k];
         const j = hijos(aps).find((n) => String(v(aps[n]?.SSIDReference) || "").replace(/\.$/, "") === `Device.WiFi.SSID.${k}`) || (aps[k] ? k : null);
         const radio = radios[String(v(s.LowerLayers) || "").replace(/\.$/, "").split(".").pop()];
+        const seg = j ? aps[j]?.Security : null;
+        const claves181 = j ? [`Device.WiFi.AccessPoint.${j}.Security.KeyPassphrase`] : [];
+        // WPA3 (o WPA2/WPA3 mixto): la clave de WPA3 es otro parametro; si no se cambia, los equipos WPA3 siguen con la vieja
+        if (j && tiene(seg, "SAEPassphrase") && escribible(seg.SAEPassphrase) && /WPA3/i.test(String(v(seg?.ModeEnabled) || ""))) claves181.push(`Device.WiFi.AccessPoint.${j}.Security.SAEPassphrase`);
         redes.push({
             id: `tr181-${k}`, indice: Number(k), ssid: v(s.SSID),
             habilitada: v(s.Enable) === null ? null : esVerdad(v(s.Enable)),
             visible: j && v(aps[j]?.SSIDAdvertisementEnabled) !== null ? esVerdad(v(aps[j].SSIDAdvertisementEnabled)) : null,
             clave: (j && v(aps[j]?.Security?.KeyPassphrase)) || null,
             banda: banda(v(radio?.OperatingFrequencyBand), Number(v(radio?.Channel)) || null, v(radio?.OperatingStandards), 0),
-            rutas: { ssid: `Device.WiFi.SSID.${k}.SSID`, visible: j ? `Device.WiFi.AccessPoint.${j}.SSIDAdvertisementEnabled` : null, claves: j ? [`Device.WiFi.AccessPoint.${j}.Security.KeyPassphrase`] : [] },
+            rutas: { ssid: `Device.WiFi.SSID.${k}.SSID`, visible: j ? `Device.WiFi.AccessPoint.${j}.SSIDAdvertisementEnabled` : null, claves: claves181, candidatas: claves181.slice(0, 1) },
         });
     }
     const conNombre = redes.filter((r) => r.ssid !== null && r.ssid !== undefined && r.ssid !== "");
@@ -147,6 +155,10 @@ async function limpiarTrabadas(hostAcs, tokenAcs, id) {
 // ("Internal error") no le sirve al cliente: algunos routers (Huawei V5R022) no aceptan ciertas claves
 // (p. ej. 99999999999999995123). Se explica que pruebe otra; el codigo queda al final para soporte.
 const RUTA_CLAVE = /KeyPassphrase|PreSharedKey/i;
+// Forma de mandar la clave que funciono por modelo (OUI-ProductClass del id del router, sin la serie). En memoria:
+// se reaprende sola tras un reinicio (cuesta un reintento la primera vez por modelo).
+const FORMA_POR_MODELO = new Map();
+const modeloDe = (id) => String(id || "").replace(/-[^-]+$/, "");
 // Deja en el log el detalle que mando el router ANTES de borrar la tarea: al borrar la tarea GenieACS borra tambien
 // su falla y se pierde que parametro rechazo (SetParameterValuesFault). El detalle solo trae nombres y codigos, no valores.
 function registrarFalla(deviceId, falla, parametros) {
@@ -255,7 +267,7 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
     // Si el router rechaza la orden (9002/9007) se reintenta con UNA sola ruta por red: el Huawei HG8145X6 (V5R022)
     // rechaza WLANConfiguration.N.KeyPassphrase con "Internal error" y acepta PreSharedKey.1.KeyPassphrase; como la
     // orden es atomica, rechazaba TODO el cambio aunque la clave fuera buena (probado a mano el 15-dic-2026).
-    const unaRuta = (patron) => (r) => { const x = r.rutas.claves.filter((k) => patron.test(k)); return x.length ? [x[0]] : r.rutas.claves.slice(0, 1); };
+    const unaRuta = (patron) => (r) => { const x = [...r.rutas.claves, ...(r.rutas.candidatas || [])].filter((k) => patron.test(k)); return x.length ? [x[0]] : r.rutas.claves.slice(0, 1); };
     const armar = (rutasClave) => {
         const ps = [];
         for (const r of objetivo) {
@@ -266,17 +278,23 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
         }
         return ps;
     };
+    // Formas de mandar la clave, en orden. Si para este MODELO ya se aprendio cual funciona, va primero: asi un
+    // cambio que queda EN COLA (router que no contesta en el momento) tambien sale con la forma correcta.
+    const formas = [(r) => r.rutas.claves, unaRuta(/PreSharedKey\.1\.KeyPassphrase$/), unaRuta(/WLANConfiguration\.\d+\.KeyPassphrase$/), unaRuta(/X_TP_PreSharedKey$/)];
+    const modelo = modeloDe(raiz._id);
+    const sabida = c ? FORMA_POR_MODELO.get(modelo) : undefined;
+    const orden = sabida ? [sabida, ...formas.keys()].filter((x, i, a) => a.indexOf(x) === i) : [...formas.keys()];
     const intentos = [];
-    for (const elegir of [(r) => r.rutas.claves, unaRuta(/PreSharedKey\.1\.KeyPassphrase$/), unaRuta(/WLANConfiguration\.\d+\.KeyPassphrase$/)]) {
-        const ps = armar(elegir);
+    for (const f of orden) {
+        const ps = armar(formas[f]);
         const firma = ps.map((x) => x[0]).join("|");
-        if (!intentos.some((o) => o.firma === firma)) intentos.push({ ps, firma });
+        if (!intentos.some((o) => o.firma === firma)) intentos.push({ ps, firma, forma: f });
         if (!c) break; // sin clave no hay nada que variar
     }
     let parametros = intentos[0].ps;
     if (!parametros.length) return { estado: "error", tipo: "router", mensaje: "El router no tiene los parámetros necesarios para ese cambio", parametros };
     // Lo que se le pidio a cada red (sin la clave), para mostrarlo
-    const cambiadas = objetivo.map((r) => ({ id: r.id, banda: r.banda, ssid: nombreDe(r) || r.ssid, clave: !!c, visible: vis }));
+    const cambiadas = objetivo.map((r) => ({ id: r.id, banda: r.banda, ssid: nombreDe(r) || r.ssid, clave: !!c && r.rutas.claves.length > 0, visible: vis }));
 
     const limpiadas = await limpiarTrabadas(hostAcs, tokenAcs, raiz._id);
     let resp;
@@ -295,7 +313,11 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
             console.log(`[aplicarWifi] ${raiz._id}: GenieACS no respondió en ${Date.now() - inicio} ms -> ${e.code || ""} ${e.message}`);
             return { ...(await enQueQuedo(base, headers, raiz._id, parametros, inicio, limpiadas)), router: raiz._id, cambiadas };
         }
-        if (resp.status !== 202) break; // 200 = el router lo aplico
+        if (resp.status !== 202) { // 200 = el router lo aplico: se recuerda la forma que funciono para este modelo
+            if (c && intentos[k].forma !== 0) FORMA_POR_MODELO.set(modelo, intentos[k].forma);
+            else if (c && k === 0 && intentos[k].forma === 0) FORMA_POR_MODELO.delete(modelo);
+            break;
+        }
         const tarea = resp.data?._id || null;
         let falla = null;
         try {
@@ -306,7 +328,9 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
             registrarFalla(raiz._id, falla, parametros);
             if (tarea) await axios.delete(`${base}/tasks/${tarea}`, { headers, timeout: TIMEOUT }).catch(() => null);
             const motivo = motivoRechazo(falla, parametros);
-            if (motivo.claveRechazada && k < intentos.length - 1) continue; // probar con otra ruta de clave
+            // probar con otra ruta de clave ante cualquier falla del router (9002/9007, y 9003/9005/9008 = ese modelo no
+            // acepta alguno de los parametros); con la ultima forma se informa el motivo
+            if (c && /^9\d{3}$/.test(String(falla?.detail?.faultCode || "")) && k < intentos.length - 1) continue;
             return { estado: "error", tipo: "router", ...motivo, parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
         }
         // GenieACS explica en el texto del 202 por qué no se aplicó en el momento (ej. "Connection request error: ..."
