@@ -90,7 +90,7 @@ function redesDelRouter(raiz) {
             // solo para confirmar el cambio (muchos routers la devuelven vacia); NUNCA se devuelve al que llama
             clave: v(w.KeyPassphrase) || v(psk?.KeyPassphrase) || v(w.X_TP_PreSharedKey) || null,
             banda: banda(v(w.OperatingFrequencyBand) || v(w.X_HW_RFBand) || v(w.X_ZTE_COM_RFBand), canal, v(w.Standard), Number(k)),
-            rutas: { ssid: `${ruta}.SSID`, visible: `${ruta}.SSIDAdvertisementEnabled`, claves, candidatas },
+            rutas: { ssid: `${ruta}.SSID`, visible: `${ruta}.SSIDAdvertisementEnabled`, enable: `${ruta}.Enable`, claves, candidatas },
         });
     }
     const ssids = raiz?.Device?.WiFi?.SSID;
@@ -110,14 +110,16 @@ function redesDelRouter(raiz) {
             visible: j && v(aps[j]?.SSIDAdvertisementEnabled) !== null ? esVerdad(v(aps[j].SSIDAdvertisementEnabled)) : null,
             clave: (j && v(aps[j]?.Security?.KeyPassphrase)) || null,
             banda: banda(v(radio?.OperatingFrequencyBand), Number(v(radio?.Channel)) || null, v(radio?.OperatingStandards), 0),
-            rutas: { ssid: `Device.WiFi.SSID.${k}.SSID`, visible: j ? `Device.WiFi.AccessPoint.${j}.SSIDAdvertisementEnabled` : null, claves: claves181, candidatas: claves181.slice(0, 1) },
+            rutas: { ssid: `Device.WiFi.SSID.${k}.SSID`, visible: j ? `Device.WiFi.AccessPoint.${j}.SSIDAdvertisementEnabled` : null, enable: `Device.WiFi.SSID.${k}.Enable`, claves: claves181, candidatas: claves181.slice(0, 1) },
         });
     }
     const conNombre = redes.filter((r) => r.ssid !== null && r.ssid !== undefined && r.ssid !== "");
     // Principal de cada banda: la primera encendida (la red de invitados no se toca)
     for (const b of new Set(conNombre.map((r) => r.banda))) {
         const deBanda = conNombre.filter((r) => r.banda === b).sort((a, c) => a.indice - c.indice);
-        const p = deBanda.find((r) => r.habilitada === true) || (deBanda.every((r) => r.habilitada === null) ? deBanda[0] : null);
+        // la primera encendida; si la banda esta toda apagada (p. ej. WiFi en pausa) o desconocida, la de menor indice.
+        // Asi "reanudar" vuelve a encender aunque ahora mismo esten todas en false (antes quedaba sin principal -> error).
+        const p = deBanda.find((r) => r.habilitada === true) || deBanda[0];
         if (p) p.principal = true;
     }
     return conNombre;
@@ -221,15 +223,19 @@ function nombre5G(ssid) {
 
 // MOTOR UNICO de cambios de WiFi (15-dic-2026): lo usan el bot (/cambiar_contra, /wifi/ssid, /wifi/ssid/visibility) y
 // /wifi/aplicar (app y portal admin por chat_comnet; portal cliente y app vieja por flasapi).
-// Aplica nombre / clave / visibilidad en las redes PRINCIPALES de cada banda (2.4 y 5 GHz) o en las que se elijan
-// (redes: ["igd-1", "igd-5", "tr181-1"...]). La CLAVE va igual a las dos redes; el NOMBRE de la de 5 GHz lleva "_5G"
-// al final salvo que se mande ssid5.
+// Aplica nombre / clave / visibilidad / encendido en las redes PRINCIPALES de cada banda (2.4 y 5 GHz) o en las que se
+// elijan (redes: ["igd-1", "igd-5", "tr181-1"...]). La CLAVE va igual a las dos redes; el NOMBRE de la de 5 GHz lleva
+// "_5G" al final salvo que se mande ssid5.
+//   habilitar: true/false escribe el Enable del SSID = pausar/reanudar el WiFi (control parental, Nivel 1). OJO: apaga
+//   la red COMPLETA de esa banda, no un dispositivo; para reanudar EXACTO lo mismo que se pauso, el que llama deberia
+//   guardar los ids de "cambiadas" y pasarlos en redes (si no, se reanuda la principal de cada banda). La WAN/TR-069 del
+//   router sigue arriba con el WiFi apagado, asi que el "reanudar" siempre llega aunque el cliente este sin WiFi.
 // Devuelve { estado: "aplicado" | "pendiente" | "sin_confirmar" | "error", tipo (en error: validacion | no_encontrado |
 //   acs | router), mensaje, claveRechazada, parametros (¡traen la clave! no devolverlos tal cual), cambiadas, ... }
 // opciones.refrescoEnFondo: no espera el refreshObject (el cambio ya lo aplicó el router; solo actualiza lo que GenieACS
 // muestra). Lo usa el bot: la plataforma corta la llamada a los 30 s y el cliente veía un mensaje raro aunque la clave cambió.
 // opciones.confirmar: espera el refresco y vuelve a leer el router para comprobar el cambio (app y portal).
-async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible, redes: elegidas } = {}, opciones = {}) {
+async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible, habilitar, redes: elegidas } = {}, opciones = {}) {
     const { base, headers } = cliente(hostAcs, tokenAcs);
     // Validacion antes de tocar el router (WPA: 8-63 caracteres imprimibles; SSID: hasta 32). Se permiten claves solo de numeros.
     const imprimible = /^[\x20-\x7E]+$/;
@@ -239,6 +245,9 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
     const c = clave === undefined || clave === null ? "" : String(clave);
     const vis = visible === undefined || visible === null || visible === "" ? undefined
         : visible === true || /^(true|1|si|sí)$/i.test(String(visible));
+    // habilitar: true = encender/reanudar, false = apagar/pausar. undefined = no se toca el encendido.
+    const hab = habilitar === undefined || habilitar === null || habilitar === "" ? undefined
+        : habilitar === true || /^(true|1|si|sí)$/i.test(String(habilitar));
     for (const [nombre, valor] of [["nombre", s], ["nombre de 5 GHz", s5]]) {
         if (valor && (valor.length > 32 || !imprimible.test(valor))) return invalido(`El ${nombre} de la red debe tener hasta 32 caracteres, sin tildes ni ñ`);
     }
@@ -247,7 +256,7 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
         if (!imprimible.test(c)) return invalido("La contraseña del WiFi no puede tener tildes, ñ ni emojis (solo letras, números y símbolos del teclado)");
         if (c !== c.trim()) return invalido("La contraseña no puede empezar ni terminar con espacios");
     }
-    if (!s && !s5 && !c && vis === undefined) return invalido("No hay cambios para aplicar");
+    if (!s && !s5 && !c && vis === undefined && hab === undefined) return invalido("No hay cambios para aplicar");
 
     let raiz;
     try {
@@ -275,6 +284,7 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
             if (n) ps.push([r.rutas.ssid, n, "xsd:string"]);
             if (c) for (const ruta of rutasClave(r)) ps.push([ruta, c, "xsd:string"]);
             if (vis !== undefined && r.rutas.visible) ps.push([r.rutas.visible, String(vis), "xsd:boolean"]);
+            if (hab !== undefined && r.rutas.enable) ps.push([r.rutas.enable, String(hab), "xsd:boolean"]);
         }
         return ps;
     };
@@ -294,7 +304,7 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
     let parametros = intentos[0].ps;
     if (!parametros.length) return { estado: "error", tipo: "router", mensaje: "El router no tiene los parámetros necesarios para ese cambio", parametros };
     // Lo que se le pidio a cada red (sin la clave), para mostrarlo
-    const cambiadas = objetivo.map((r) => ({ id: r.id, banda: r.banda, ssid: nombreDe(r) || r.ssid, clave: !!c && r.rutas.claves.length > 0, visible: vis }));
+    const cambiadas = objetivo.map((r) => ({ id: r.id, banda: r.banda, ssid: nombreDe(r) || r.ssid, clave: !!c && r.rutas.claves.length > 0, visible: vis, habilitar: hab }));
 
     const limpiadas = await limpiarTrabadas(hostAcs, tokenAcs, raiz._id);
     let resp;
@@ -362,11 +372,12 @@ async function aplicarWifi(hostAcs, tokenAcs, id, { ssid, ssid5, clave, visible,
         if (n && d.ssid !== n) noCoincide.push(`${r.banda}: el nombre sigue siendo "${d.ssid}"`);
         if (c && d.clave && d.clave !== c) noCoincide.push(`${r.banda}: la contraseña no cambió`);
         if (vis !== undefined && d.visible !== null && d.visible !== vis) noCoincide.push(`${r.banda}: la visibilidad no cambió`);
+        if (hab !== undefined && d.habilitada !== null && d.habilitada !== hab) noCoincide.push(`${r.banda}: el WiFi ${hab ? "no se encendió" : "no se apagó"}`);
     }
     if (noCoincide.length) {
         return { estado: "sin_confirmar", mensaje: `GenieACS dice que el router aceptó la orden, pero al leerlo de nuevo: ${noCoincide.join("; ")}. Algunos modelos aplican el cambio recién al reiniciarse o necesitan otro parámetro.${extra}`, parametros, limpiadas, router: raiz._id, cambiadas };
     }
-    const confirmado = despues && (s || s5 || vis !== undefined) ? " Se leyó el router de nuevo y quedó igual a lo pedido." : "";
+    const confirmado = despues && (s || s5 || vis !== undefined || hab !== undefined) ? " Se leyó el router de nuevo y quedó igual a lo pedido." : "";
     const sinLeerClave = c && objetivo.every((r) => !ahora.find((x) => x.id === r.id)?.clave) ? " (Este router no informa la contraseña, por eso no se puede leer para confirmarla: pruébala desde un celular.)" : "";
     return { estado: "aplicado", mensaje: `El router aplicó el cambio.${confirmado}${sinLeerClave}${extra}`, parametros, respuesta: resp.data, limpiadas, router: raiz._id, cambiadas };
 }

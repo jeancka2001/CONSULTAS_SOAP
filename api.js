@@ -1539,6 +1539,7 @@ app.post("/wifi/ssid/visibility", validarIPyToken, async (req, res) => {
 // cliente y versiones viejas de la app); el bot llega al MISMO motor (wifiAcs.aplicarWifi) por /cambiar_contra,
 // /wifi/ssid y /wifi/ssid/visibility, que ademas crean el ticket.
 // Body: { info (id del router en GenieACS) | idservicio (+ idcliente/cedula), ssid?, ssid5?, clave?, visible?,
+//         habilitar?: true/false (pausar/reanudar WiFi = Enable del SSID; control parental Nivel 1),
 //         redes?: ["igd-1","igd-5"...] (si no, las principales 2.4 y 5 GHz), confirmar?: true (vuelve a leer el router) }
 // La clave va a las dos redes; el nombre de la de 5 GHz lleva "_5G" al final salvo que venga ssid5.
 // Respuesta: { estado: aplicado | pendiente | sin_confirmar | error, mensaje, claveRechazada, router, parametros (cantidad),
@@ -1548,7 +1549,7 @@ app.post("/wifi/aplicar", validarIPyToken, async (req, res) => {
   const b = req.body || {};
   console.log("Llamada a /wifi/aplicar", {
     tenant: req.tenant?.id, info: b.info, idservicio: b.idservicio, ssid: b.ssid, ssid5: b.ssid5,
-    clave: b.clave ? `(${String(b.clave).length} caracteres)` : undefined, visible: b.visible, redes: b.redes, confirmar: !!b.confirmar,
+    clave: b.clave ? `(${String(b.clave).length} caracteres)` : undefined, visible: b.visible, habilitar: b.habilitar, redes: b.redes, confirmar: !!b.confirmar,
   });
   try {
     const cfg = req.tenant?.config;
@@ -1558,7 +1559,7 @@ app.post("/wifi/aplicar", validarIPyToken, async (req, res) => {
     const id = String(b.info || "").trim();
     if (!id) return res.status(400).json({ estado: "error", mensaje: "Falta info (id del router) o idservicio" });
     const r = await wifiAcs.aplicarWifi(String(cfg.HOST_ACS).replace(/\/+$/, ""), cfg.TOKEN_SMARTOLT, id,
-      { ssid: b.ssid, ssid5: b.ssid5, clave: b.clave, visible: b.visible, redes: b.redes },
+      { ssid: b.ssid, ssid5: b.ssid5, clave: b.clave, visible: b.visible, habilitar: b.habilitar, redes: b.redes },
       b.confirmar ? { confirmar: true } : { refrescoEnFondo: true });
     const status = { validacion: 400, no_encontrado: 404, acs: 502 }[r.tipo] || 200;
     console.log("Resultado /wifi/aplicar:", { router: r.router || id, estado: r.estado, mensaje: r.mensaje, parametros: (r.parametros || []).length });
